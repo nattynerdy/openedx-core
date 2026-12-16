@@ -1318,9 +1318,12 @@ def _cascade_remove_from_group(group: CompetencyCriteriaGroup, user: UserType | 
         _cascade_remove_from_group(parent, user)
 
 
-def _write_criterion_archived(criterion: CompetencyCriterion, user: UserType) -> bool:
+def _write_criterion_archived(criterion: CompetencyCriterion, user: UserType | None) -> bool:
     """
     Archive ``criterion`` in place, recording ``user`` in its history, without cascading to its group.
+
+    ``user`` may be ``None``, for an archive that no user asked for. See ``_set_history_user()`` for what the
+    history then records.
 
     Returns False and writes nothing if ``criterion`` is already archived, so a repeat call adds no history row.
     """

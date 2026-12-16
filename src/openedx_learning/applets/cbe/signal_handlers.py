@@ -1,5 +1,5 @@
 """
-Receivers that clean up criteria groups after a cascading delete removes the criteria or child groups under them.
+Receivers that keep criteria groups in step with deleted criteria and archived ObjectTags.
 
 Two deletes that happen outside the CBE API can leave a group with nothing under it:
 
@@ -10,10 +10,11 @@ Two deletes that happen outside the CBE API can leave a group with nothing under
 The receivers walk up from the emptied group and delete or archive each group the same way
 ``delete_or_archive_competency_criterion()`` does.
 
-Nothing here runs in two cases:
+A locked ``ObjectTag`` is archived instead of deleted, so no criterion is deleted and no delete receiver here
+runs. The tagging app sends ``object_tags_archived`` for it, and a receiver archives the criteria that still use
+that ``ObjectTag``, then walks up from their groups as for a delete.
 
-- A locked ``ObjectTag`` is archived instead of deleted, so no criterion is deleted.
-- A criterion deleted for any other reason is handled by whoever deleted it.
+A criterion deleted for any other reason is handled by whoever deleted it.
 """
 import logging
 
@@ -24,8 +25,9 @@ from django.dispatch import receiver
 
 from openedx_catalog.models_api import CourseRun
 from openedx_tagging.models import ObjectTag, Tag
+from openedx_tagging.signals import object_tags_archived
 
-from .api import _archive_or_delete_unused_object_tags, _cascade_remove_from_group
+from .api import _archive_or_delete_unused_object_tags, _cascade_remove_from_group, _write_criterion_archived
 from .models import CompetencyCriteriaGroup, CompetencyCriterion
 
 log = logging.getLogger(__name__)
@@ -42,9 +44,14 @@ def _is_delete_of(origin: object, model: type[Model]) -> bool:
     return isinstance(origin, model)
 
 
-def _delete_or_archive_emptied_groups_upward_from(group_id: int, trigger: str) -> None:
+def _delete_or_archive_emptied_groups_upward_from(
+    group_id: int, trigger: str, archive_object_tag_ids: set[int] | None = None
+) -> None:
     """
     Walk up from ``group_id``, deleting or archiving each group left with no live children.
+
+    When ``archive_object_tag_ids`` is given, the live criteria in the group that use those ObjectTags are archived
+    first, under the same lock and in the same savepoint as the walk, so a failure leaves them live.
 
     Does nothing if the group is already gone.
     Any failure other than a database ``OperationalError`` is logged and swallowed.
@@ -57,16 +64,22 @@ def _delete_or_archive_emptied_groups_upward_from(group_id: int, trigger: str) -
         with transaction.atomic():
             # The Tag row lock closes two races: a rule created into a group this cleanup is deleting, and two
             # cleanups that each see the other's group and stop, leaving an empty group behind. No constraint can
-            # express "this group has no children". CBE writers lock the Tag first, but here the delete already holds
-            # ObjectTag or CourseRun rows, and one delete locks a Tag per competency it touches. So this can deadlock
-            # with a CBE writer or with another delete: the database fails one side with an OperationalError
-            # (MySQL 1213) and no data is corrupted.
+            # express "this group has no children". CBE writers lock the Tag first, but here the delete or archive
+            # already holds ObjectTag or CourseRun rows, and one of them locks a Tag per competency it touches. So
+            # this can deadlock with a CBE writer or with another delete: the database fails one side with an
+            # OperationalError (MySQL 1213) and no data is corrupted.
             if Tag.objects.select_for_update().filter(pk=group.tag_id).first() is None:
                 return
             # Re-read under the lock: a concurrent cleanup may have removed or changed the lineage.
             group = groups.filter(pk=group_id).first()
             if group is None:
                 return
+            if archive_object_tag_ids:
+                live_criteria = CompetencyCriterion.objects.filter(
+                    group_id=group.pk, object_tag_id__in=archive_object_tag_ids, archived=False
+                )
+                for criterion in live_criteria:
+                    _write_criterion_archived(criterion, None)
             _cascade_remove_from_group(group, None)
     except OperationalError:
         # Any OperationalError, such as a deadlock or a lock wait timeout, can leave the surrounding transaction
@@ -99,6 +112,30 @@ def _clean_up_groups_after_criterion_deleted_with_object_tag(
         instance.group_id,
         f"CompetencyCriterion {instance.pk} deleted with ObjectTag {instance.object_tag_id}",
     )
+
+
+@receiver(object_tags_archived, sender=ObjectTag)
+def _archive_criteria_and_emptied_groups_of_archived_object_tags(object_tag_ids: list[int], **kwargs) -> None:
+    """
+    Archive the live criteria that use newly archived ``ObjectTag`` rows, and each group left with no live children.
+
+    The tagging app sends this signal, inside the transaction that archived the ObjectTags, when it removes a
+    deletion-locked ``ObjectTag``. The criteria on it survive the removal, so they are archived here. Tagging the
+    content again revives the ObjectTag and leaves the criteria archived.
+
+    The live criteria are read before any lock is taken, and the receiver returns when there are none. The CBE API
+    archives its criteria before their ObjectTags, so the signal that its own archives cause costs one query. Each
+    group is cleaned up in its own savepoint, under its ``Tag`` lock, in ``(tag_id, group_id)`` order.
+    """
+    object_tag_ids_by_group: dict[tuple[int, int], set[int]] = {}
+    for tag_id, group_id, object_tag_id in CompetencyCriterion.objects.filter(
+        object_tag_id__in=object_tag_ids, object_tag__archived=True, archived=False
+    ).values_list("group__tag_id", "group_id", "object_tag_id"):
+        object_tag_ids_by_group.setdefault((tag_id, group_id), set()).add(object_tag_id)
+    for (_tag_id, group_id), group_object_tag_ids in sorted(object_tag_ids_by_group.items()):
+        _delete_or_archive_emptied_groups_upward_from(
+            group_id, f"ObjectTags {sorted(group_object_tag_ids)} archived", group_object_tag_ids
+        )
 
 
 @receiver(pre_delete, sender=CompetencyCriteriaGroup)

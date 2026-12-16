@@ -1,4 +1,7 @@
-"""Tests for the receivers that clean up criteria groups when a criterion is deleted with its ObjectTag."""
+"""
+Tests for the receivers that keep criteria groups in step with the deletion of their criteria, and with the
+archiving of their ObjectTags.
+"""
 import logging
 from collections.abc import Callable
 from decimal import Decimal
@@ -22,6 +25,7 @@ from openedx_learning.applets.cbe import signal_handlers
 from openedx_learning.models import (
     CompetencyCriteriaGroup,
     CompetencyCriterion,
+    CompetencyTaxonomy,
     LogicOperator,
     MasteryStatus,
     StudentCompetencyCriterionStatus,
@@ -29,6 +33,7 @@ from openedx_learning.models import (
 )
 from openedx_tagging.api import delete_object_tags, lock_object_tags_for_deletion, tag_object
 from openedx_tagging.models import ObjectTag, Tag
+from openedx_tagging.signals import object_tags_archived
 
 from .utils import make_criterion, make_object_tag
 
@@ -58,6 +63,26 @@ def _second_run(course_run: CourseRun) -> CourseRun:
 def _archived(group: CompetencyCriteriaGroup) -> bool:
     """Return the group's archived flag as stored."""
     return CompetencyCriteriaGroup.objects.get(pk=group.pk).archived
+
+
+def _criterion_archived(criterion: CompetencyCriterion) -> bool:
+    """Return the criterion's archived flag as stored."""
+    return CompetencyCriterion.objects.get(pk=criterion.pk).archived
+
+
+def _history_count(model_name: str, ids: list[int]) -> int:
+    """
+    Return how many history rows the given ``CompetencyCriterion`` or ``CompetencyCriteriaGroup`` ids have.
+
+    The historical model comes from the app registry because simple_history's ``.history`` has no type stubs.
+    """
+    return apps.get_model("openedx_learning", f"Historical{model_name}").objects.filter(id__in=ids).count()
+
+
+def _archive_locked_object_tag(object_tag: ObjectTag, taxonomy: CompetencyTaxonomy) -> None:
+    """Lock ``object_tag`` and remove it with tag_object(), which archives it instead of deleting it."""
+    lock_object_tags_for_deletion([object_tag.pk])
+    tag_object(object_tag.object_id, taxonomy, [])
 
 
 def _newest_history_row(group: CompetencyCriteriaGroup):
@@ -150,10 +175,10 @@ def test_two_competencies_on_one_subsection_clean_up_independently(
     assert CompetencyCriteriaGroup.objects.filter(pk__in=[root_b.pk, course_b.pk, leaf_b.pk]).count() == 3
 
 
-def test_deleting_a_locked_object_tag_archives_it_and_leaves_criteria_and_groups_alone(
+def test_deleting_a_locked_object_tag_archives_it_and_its_criterion_and_groups(
     *, tag, course_run, object_tag, default_rule_profile,
 ) -> None:
-    """A locked ObjectTag is archived by the delete, so no criterion is cascaded away and no group is touched."""
+    """A locked ObjectTag is archived by the delete, which archives its criterion and groups instead of deleting."""
     # root > Fall course level > leaf (rule on block p1)
     root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
     criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
@@ -161,14 +186,11 @@ def test_deleting_a_locked_object_tag_archives_it_and_leaves_criteria_and_groups
 
     delete_object_tags(object_tag.object_id)
 
-    object_tag_after_delete = ObjectTag.objects.get(pk=object_tag.pk)
-    assert object_tag_after_delete.archived is True
-    assert CompetencyCriterion.objects.filter(
-        pk=criterion.pk, object_tag=object_tag_after_delete, archived=False
-    ).exists()
-    assert _archived(root) is False
-    assert _archived(course_level) is False
-    assert _archived(leaf) is False
+    assert ObjectTag.objects.get(pk=object_tag.pk).archived is True
+    assert _criterion_archived(criterion) is True
+    assert _archived(leaf) is True
+    assert _archived(course_level) is True
+    assert _archived(root) is True
 
 
 def _delete_criterion_through_the_api(criterion, user):
@@ -523,7 +545,7 @@ def test_an_already_locked_object_tag_nothing_uses_is_archived_by_a_course_delet
 def test_one_delete_archives_a_locked_object_tag_and_removes_an_unlocked_one_with_its_groups(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
 ) -> None:
-    """A single delete archives the locked ObjectTag, and cleans up after the unlocked one."""
+    """A single delete archives the locked ObjectTag and its rule, and cleans up after the unlocked one."""
     # competency A: root_a > Fall course level > leaf_a (rule on block p1, on the locked ObjectTag)
     # competency B: root_b > Fall course level > leaf_b (rule on block p1, on the unlocked ObjectTag)
     shared_object_id = object_tag.object_id
@@ -531,14 +553,15 @@ def test_one_delete_archives_a_locked_object_tag_and_removes_an_unlocked_one_wit
     _, _, leaf_a = _create_root_course_level_and_leaf_groups(tag, course_run)
     root_b, course_b, leaf_b = _create_root_course_level_and_leaf_groups(tag_b, course_run)
     object_tag_b = make_object_tag(competency_taxonomy, tag_b, shared_object_id)
-    make_criterion(group=leaf_a, object_tag=object_tag, rule_profile=default_rule_profile)
+    criterion_a = make_criterion(group=leaf_a, object_tag=object_tag, rule_profile=default_rule_profile)
     criterion_b = make_criterion(group=leaf_b, object_tag=object_tag_b, rule_profile=default_rule_profile)
     lock_object_tags_for_deletion([object_tag.pk])
 
     delete_object_tags(shared_object_id)
 
-    object_tag_after_delete = ObjectTag.objects.get(pk=object_tag.pk)
-    assert object_tag_after_delete.archived is True
+    assert ObjectTag.objects.get(pk=object_tag.pk).archived is True
+    assert _criterion_archived(criterion_a) is True
+    assert _archived(leaf_a) is True
     assert not ObjectTag.objects.filter(pk=object_tag_b.pk).exists()
     assert not CompetencyCriterion.objects.filter(pk=criterion_b.pk).exists()
     assert not CompetencyCriteriaGroup.objects.filter(pk__in=[root_b.pk, course_b.pk, leaf_b.pk]).exists()
@@ -711,3 +734,297 @@ def test_a_lock_error_in_the_object_tag_cleanup_is_not_swallowed(
 
     with pytest.raises(OperationalError):
         course_run.delete()
+
+
+def test_archiving_a_locked_object_tag_archives_its_criterion_and_the_emptied_lineage(
+    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+) -> None:
+    """Removing a locked ObjectTag archives its criterion and each group above it left with no live child."""
+    # root > Fall course level > leaf (rule)
+    root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+
+    _archive_locked_object_tag(object_tag, competency_taxonomy)
+
+    assert ObjectTag.objects.get(pk=object_tag.pk).archived is True
+    assert _criterion_archived(criterion) is True
+    assert _archived(leaf) is True
+    assert _archived(course_level) is True
+    assert _archived(root) is True
+
+
+def test_two_criteria_in_one_group_archive_the_group_once(
+    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+) -> None:
+    """Both criteria are archived, and the group they share is written once, not once per criterion."""
+    # root > Fall course level > leaf (rule on block p1, rule on block p2)
+    _, _, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    other_object_tag = make_object_tag(competency_taxonomy, tag, OTHER_OBJECT_ID)
+    first = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    second = make_criterion(group=leaf, object_tag=other_object_tag, rule_profile=default_rule_profile)
+    lock_object_tags_for_deletion([object_tag.pk, other_object_tag.pk])
+    leaf_history = _history_count("CompetencyCriteriaGroup", [leaf.pk])
+
+    ObjectTag.objects.filter(pk__in=[object_tag.pk, other_object_tag.pk]).delete()
+
+    assert CompetencyCriterion.objects.filter(pk__in=[first.pk, second.pk], archived=True).count() == 2
+    assert _archived(leaf) is True
+    assert _history_count("CompetencyCriteriaGroup", [leaf.pk]) == leaf_history + 1
+
+
+def test_the_archive_writes_history_rows_with_the_archived_flag_set(
+    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+) -> None:
+    """The history tables show the group and the criterion the archive wrote, with ``archived`` set."""
+    # root > Fall course level > leaf (rule)
+    _, _, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+
+    _archive_locked_object_tag(object_tag, competency_taxonomy)
+
+    newest_row_of_leaf = _newest_history_row(leaf)
+    assert newest_row_of_leaf.history_type == "~"
+    assert newest_row_of_leaf.archived is True
+    historical_criterion = apps.get_model("openedx_learning", "HistoricalCompetencyCriterion")
+    newest_row_of_criterion = (
+        historical_criterion.objects.filter(id=criterion.pk).order_by("-history_date", "-history_id").first()
+    )
+    assert newest_row_of_criterion.history_type == "~"
+    assert newest_row_of_criterion.archived is True
+
+
+def test_reviving_an_object_tag_leaves_the_rule_archived(
+    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+) -> None:
+    """Tagging the content again revives the ObjectTag, while the criterion and its groups stay archived."""
+    # root > Fall course level > leaf (rule)
+    root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    _archive_locked_object_tag(object_tag, competency_taxonomy)
+
+    tag_object(object_tag.object_id, competency_taxonomy, [tag.value])
+
+    assert ObjectTag.objects.get(pk=object_tag.pk).archived is False
+    assert _criterion_archived(criterion) is True
+    assert _archived(leaf) is True
+    assert _archived(course_level) is True
+    assert _archived(root) is True
+
+
+@pytest.mark.parametrize("sibling_group", ["same_leaf", "sibling_leaf"])
+def test_a_live_sibling_criterion_stops_the_archive_walk(
+    sibling_group: str, *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+) -> None:
+    """
+    A live criterion next to the archived one keeps its own group and every group above it live.
+
+    A sibling in the same leaf keeps that leaf live, and a sibling in another leaf keeps the course-level group
+    and the root live.
+    """
+    # root > Fall course level > [leaf (rule), other_leaf (rule)], where other_leaf is leaf itself for "same_leaf"
+    root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    other_leaf = leaf if sibling_group == "same_leaf" else CompetencyCriteriaGroup.objects.create(
+        tag=tag, parent=course_level
+    )
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    sibling = make_criterion(
+        group=other_leaf,
+        object_tag=make_object_tag(competency_taxonomy, tag, OTHER_OBJECT_ID),
+        rule_profile=default_rule_profile,
+    )
+
+    _archive_locked_object_tag(object_tag, competency_taxonomy)
+
+    assert _criterion_archived(criterion) is True
+    assert _criterion_archived(sibling) is False
+    assert _archived(leaf) is (sibling_group == "sibling_leaf")
+    assert _archived(other_leaf) is False
+    assert _archived(course_level) is False
+    assert _archived(root) is False
+
+
+def test_archiving_the_object_tag_of_an_already_archived_rule_changes_nothing_more(
+    *, user, now, tag, course_run, object_tag, default_rule_profile, django_assert_num_queries,
+) -> None:
+    """
+    Archiving a criterion through the authoring API archives its ObjectTag, and that signal changes nothing more.
+
+    The receiver is reached, finds no live criterion, and writes no further history row. Sent again, it runs one
+    query, so it takes no group lock.
+    """
+    # root > Fall course level > leaf (rule with a learner status)
+    root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    StudentCompetencyCriterionStatus.objects.create(
+        user=user, criterion=criterion, status_id=MasteryStatus.DEMONSTRATED, created=now, modified=now,
+    )
+    group_ids = [leaf.pk, course_level.pk, root.pk]
+    criterion_history = _history_count("CompetencyCriterion", [criterion.pk])
+    group_history = _history_count("CompetencyCriteriaGroup", group_ids)
+    sent: list[list[int]] = []
+
+    def _record_sent_ids(object_tag_ids, **_kwargs):
+        sent.append(object_tag_ids)
+
+    object_tags_archived.connect(_record_sent_ids)
+    try:
+        delete_or_archive_competency_criterion(criterion.id, user)
+    finally:
+        object_tags_archived.disconnect(_record_sent_ids)
+
+    assert sent == [[object_tag.pk]]
+    assert ObjectTag.objects.get(pk=object_tag.pk).archived is True
+    assert _criterion_archived(criterion) is True
+    assert _archived(leaf) is True
+    assert _archived(course_level) is True
+    assert _archived(root) is True
+    assert _history_count("CompetencyCriterion", [criterion.pk]) == criterion_history + 1
+    assert _history_count("CompetencyCriteriaGroup", group_ids) == group_history + len(group_ids)
+    with django_assert_num_queries(1):
+        object_tags_archived.send(sender=ObjectTag, object_tag_ids=sent[0])
+
+
+def test_the_object_tag_signal_from_a_group_archive_changes_nothing_more(
+    *, user, now, tag, course_run, object_tag, default_rule_profile, django_assert_num_queries,
+) -> None:
+    """The signal sent from inside a group archive's own cleanup finds no live criteria and runs one query."""
+    # root > Fall course level > leaf (rule with a learner status)
+    _, _, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    StudentCompetencyCriterionStatus.objects.create(
+        user=user, criterion=criterion, status_id=MasteryStatus.DEMONSTRATED, created=now, modified=now,
+    )
+    sent: list[list[int]] = []
+
+    def _record_sent_ids(object_tag_ids, **_kwargs):
+        sent.append(object_tag_ids)
+
+    object_tags_archived.connect(_record_sent_ids)
+    try:
+        delete_or_archive_competency_criteria_group(leaf.pk, user)
+    finally:
+        object_tags_archived.disconnect(_record_sent_ids)
+
+    assert _criterion_archived(criterion) is True
+    assert sent == [[object_tag.pk]]
+    with django_assert_num_queries(1):
+        object_tags_archived.send(sender=ObjectTag, object_tag_ids=sent[0])
+
+
+def test_object_tags_archived_sent_twice_writes_nothing_the_second_time(
+    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+) -> None:
+    """Sending the same ids again, as a concurrent archive can, writes no history row."""
+    # root > Fall course level > leaf (rule)
+    root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    _archive_locked_object_tag(object_tag, competency_taxonomy)
+    group_ids = [leaf.pk, course_level.pk, root.pk]
+    criterion_history = _history_count("CompetencyCriterion", [criterion.pk])
+    group_history = _history_count("CompetencyCriteriaGroup", group_ids)
+
+    object_tags_archived.send(sender=ObjectTag, object_tag_ids=[object_tag.pk])
+
+    assert _history_count("CompetencyCriterion", [criterion.pk]) == criterion_history
+    assert _history_count("CompetencyCriteriaGroup", group_ids) == group_history
+
+
+def test_object_tags_archived_for_a_live_object_tag_changes_nothing(
+    *, tag, course_run, object_tag, default_rule_profile,
+) -> None:
+    """A signal that names an ObjectTag that is not archived leaves its live criterion and groups alone."""
+    # root > Fall course level > leaf (rule)
+    root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    group_history = _history_count("CompetencyCriteriaGroup", [leaf.pk, course_level.pk, root.pk])
+
+    object_tags_archived.send(sender=ObjectTag, object_tag_ids=[object_tag.pk])
+
+    assert _criterion_archived(criterion) is False
+    assert _archived(leaf) is False
+    assert _archived(course_level) is False
+    assert _archived(root) is False
+    assert _history_count("CompetencyCriteriaGroup", [leaf.pk, course_level.pk, root.pk]) == group_history
+
+
+def test_the_object_tag_archive_cleans_up_groups_in_tag_then_group_order(
+    *, competency_taxonomy, tag, course_run, default_rule_profile, monkeypatch,
+) -> None:
+    """
+    Groups are cleaned up by competency tag, then by group, so every receiver takes the Tag locks in one order.
+
+    The second competency's groups are created first, so they have the lower primary keys, while its tag has the
+    higher one. Only the receiver's ordering puts the first competency's group first.
+    """
+    # competency B: root_b > Fall course level > leaf_b (rule on block p2)
+    # competency A: root_a > Fall course level > leaf_a (rule on block p2)
+    tag_b = Tag.objects.create(taxonomy=competency_taxonomy, value="Other Competency")
+    _, _, leaf_b = _create_root_course_level_and_leaf_groups(tag_b, course_run)
+    object_tag_b = make_object_tag(competency_taxonomy, tag_b, OTHER_OBJECT_ID)
+    _, _, leaf_a = _create_root_course_level_and_leaf_groups(tag, course_run)
+    object_tag_a = make_object_tag(competency_taxonomy, tag, OTHER_OBJECT_ID)
+    make_criterion(group=leaf_b, object_tag=object_tag_b, rule_profile=default_rule_profile)
+    make_criterion(group=leaf_a, object_tag=object_tag_a, rule_profile=default_rule_profile)
+    lock_object_tags_for_deletion([object_tag_a.pk, object_tag_b.pk])
+    walked_from_group_ids: list[int] = []
+    real_walk = signal_handlers._delete_or_archive_emptied_groups_upward_from  # pylint: disable=protected-access
+
+    def _record_walk(group_id, *args, **kwargs):
+        walked_from_group_ids.append(group_id)
+        real_walk(group_id, *args, **kwargs)
+
+    monkeypatch.setattr(signal_handlers, "_delete_or_archive_emptied_groups_upward_from", _record_walk)
+
+    delete_object_tags(OTHER_OBJECT_ID)
+
+    assert walked_from_group_ids == [leaf_a.pk, leaf_b.pk]
+
+
+def test_a_failed_object_tag_archive_cleanup_warns_and_leaves_the_criteria_unarchived(
+    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile, monkeypatch, caplog,
+) -> None:
+    """A failure after the writes undoes that group's savepoint, criterion archive included; the archive stands."""
+    # root > Fall course level > leaf (rule)
+    root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+
+    def _archive_the_leaf_then_fail(group, _user):
+        CompetencyCriteriaGroup.objects.filter(pk=group.pk).update(archived=True)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(signal_handlers, "_cascade_remove_from_group", _archive_the_leaf_then_fail)
+
+    _archive_locked_object_tag(object_tag, competency_taxonomy)
+
+    assert ObjectTag.objects.get(pk=object_tag.pk).archived is True
+    assert _criterion_archived(criterion) is False
+    assert _archived(leaf) is False
+    assert _archived(course_level) is False
+    assert _archived(root) is False
+    [record] = caplog.records
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == (
+        f"Group cleanup failed after ObjectTags [{object_tag.pk}] archived; "
+        f"CompetencyCriteriaGroup left in place: {leaf.pk}"
+    )
+    assert record.exc_info is not None
+
+
+def test_a_lock_error_in_the_object_tag_archive_cleanup_is_not_swallowed(
+    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile, monkeypatch,
+) -> None:
+    """A database OperationalError propagates out of the archive that triggered the receiver, and undoes it."""
+    # root > Fall course level > leaf (rule)
+    _, _, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+
+    def _deadlock(*_args, **_kwargs):
+        raise OperationalError("Deadlock found")
+
+    monkeypatch.setattr(signal_handlers, "_cascade_remove_from_group", _deadlock)
+
+    with pytest.raises(OperationalError):
+        _archive_locked_object_tag(object_tag, competency_taxonomy)
+
+    assert ObjectTag.objects.get(pk=object_tag.pk).archived is False
+    assert _criterion_archived(criterion) is False
