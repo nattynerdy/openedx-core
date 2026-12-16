@@ -1701,14 +1701,18 @@ class TestTaxonomyDeleteTags(TestTagTaxonomyMixin, TestCase):
 
     @patch(OBJECT_IDS_TASK_PATCH_TARGET)
     def test_failed_archive_notification_does_not_stop_hard_delete_notification(self, mock_delay) -> None:
-        mock_delay.side_effect = [RuntimeError("broker down"), None]
+        def fail_for_the_archived_object(object_ids: list[str]) -> None:
+            if object_ids == ["locked-object"]:
+                raise RuntimeError("broker down")
+
+        mock_delay.side_effect = fail_for_the_archived_object
         self._tag_object_and_lock_object_tag_for_deletion("Mammalia")
         api.tag_object("obj-a", self.taxonomy, ["Arthropoda"])
 
         with self.captureOnCommitCallbacks(execute=True):
             self.taxonomy.delete_tags(["Animalia"], with_subtags=True)
 
-        assert queued_object_id_chunks(mock_delay) == [["locked-object"], ["obj-a"]]
+        assert sorted(queued_object_id_chunks(mock_delay)) == [["locked-object"], ["obj-a"]]
 
     @patch(OBJECT_IDS_TASK_PATCH_TARGET)
     def test_notification_query_count_does_not_grow_with_objects(self, mock_delay) -> None:

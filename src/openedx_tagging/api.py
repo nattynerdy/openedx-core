@@ -29,6 +29,7 @@ from .data import TagDataQuerySet
 from .models import ObjectTag, Tag, Taxonomy
 from .models.base import ConcurrentDeleteError as _ConcurrentDeleteError
 from .models.base import _ConcurrentWrite, _retry_delete_on_concurrent_write
+from .signals import taxonomies_archived
 from .tasks import queue_content_object_associations_changed
 
 # Export this as part of the API
@@ -820,6 +821,10 @@ def delete_taxonomy(taxonomy: Taxonomy) -> None:
 
     The content objects tagged in a newly archived taxonomy are notified once the transaction commits.
 
+    Archiving sends :data:`~openedx_tagging.signals.taxonomies_archived` inside the transaction that archives, and
+    only if the taxonomy was not already archived. A receiver error propagates, rolls the archive back, and leaves
+    ``taxonomy.archived`` as it was.
+
     :param taxonomy: The taxonomy to delete or archive.
     :raises ProtectedError: If the taxonomy has no deletion-locked association but another model still protects
         one of its tags from deletion.
@@ -833,18 +838,26 @@ def delete_taxonomy(taxonomy: Taxonomy) -> None:
     if not is_taxonomy_locked_for_deletion(taxonomy_id):
         if _retry_delete_on_concurrent_write(partial(_delete_taxonomy_unless_locked, taxonomy_id)):
             return
-    # A bulk update sends no signal, so the event for the content objects tagged in this taxonomy is queued here.
-    # A taxonomy that was already archived is skipped, because this call changes nothing about it.
-    newly_archived = Taxonomy.objects.filter(pk=taxonomy_id, archived=False).update(archived=True)
+    # A bulk update sends no model signal, so the archive is announced here. A taxonomy that was already archived is
+    # skipped, because this call changes nothing about it.
+    object_ids: list[str] = []
+    with transaction.atomic():
+        newly_archived = Taxonomy.objects.filter(pk=taxonomy_id, archived=False).update(archived=True)
+        if newly_archived:
+            # Object tags that were previously archived are left out because their content objects already do not
+            # show the newly archived taxonomy. The ids are read before the signal is sent, because a receiver may
+            # archive some of these object tags, which would drop their objects from this query.
+            object_ids = list(
+                ObjectTag.objects.filter(taxonomy_id=taxonomy_id, archived=False)
+                .values_list("object_id", flat=True)
+                .distinct()
+            )
+            taxonomies_archived.send(sender=Taxonomy, taxonomy_ids=[taxonomy_id])
+    # The instance changes, and the objects are queued, only after the block. An error from a receiver rolls back the
+    # archive and leaves the instance as it was, while a failure to queue leaves the archive in place.
     taxonomy.archived = True
     if newly_archived:
-        # Object tags that were previously archived are left out because their content objects already do not
-        # show the newly archived taxonomy.
-        queue_content_object_associations_changed(
-            ObjectTag.objects.filter(taxonomy_id=taxonomy_id, archived=False)
-            .values_list("object_id", flat=True)
-            .distinct()
-        )
+        queue_content_object_associations_changed(object_ids)
 
 
 def _delete_taxonomy_unless_locked(taxonomy_id: int) -> bool:
