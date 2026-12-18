@@ -1,5 +1,5 @@
 """
-Receivers that clean up criteria groups after a cascading delete removes the criteria or child groups under them.
+Receivers that keep criteria groups in step with deleted criteria and archived ObjectTags, tags, and taxonomies.
 
 Two deletes that happen outside the CBE API can leave a group with nothing under it:
 
@@ -10,12 +10,18 @@ Two deletes that happen outside the CBE API can leave a group with nothing under
 The receivers walk up from the emptied group and delete or archive each group the same way
 ``delete_or_archive_competency_criterion()`` does.
 
-Nothing here runs in two cases:
+A locked ``ObjectTag`` is archived instead of deleted, so no criterion is deleted and no delete receiver here
+runs. The tagging app sends ``object_tags_archived`` for it, and a receiver archives the criteria that still use
+that ``ObjectTag``, then walks up from their groups as for a delete.
 
-- A locked ``ObjectTag`` is archived instead of deleted, so no criterion is deleted.
-- A criterion deleted for any other reason is handled by whoever deleted it.
+Archiving a ``Tag`` or a ``Taxonomy`` removes nothing, so the rules of an archived competency stay in place. The
+tagging app sends ``tags_archived`` or ``taxonomies_archived`` for it, and a receiver archives the whole criteria
+tree of each competency affected.
+
+A criterion deleted for any other reason is handled by whoever deleted it.
 """
 import logging
+from collections.abc import Callable
 
 from django.db import OperationalError, transaction
 from django.db.models import Model, QuerySet
@@ -23,9 +29,16 @@ from django.db.models.signals import post_delete, pre_delete
 from django.dispatch import receiver
 
 from openedx_catalog.models_api import CourseRun
-from openedx_tagging.models import ObjectTag, Tag
+from openedx_tagging.models import ObjectTag, Tag, Taxonomy
+from openedx_tagging.signals import object_tags_archived, tags_archived, taxonomies_archived
 
-from .api import _archive_or_delete_unused_object_tags, _cascade_remove_from_group
+from .api import (
+    _archive_competency_criteria_subtree,
+    _archive_or_delete_unused_object_tags,
+    _cascade_remove_from_group,
+    _competency_criteria_subtree,
+    _write_criterion_archived,
+)
 from .models import CompetencyCriteriaGroup, CompetencyCriterion
 
 log = logging.getLogger(__name__)
@@ -42,9 +55,14 @@ def _is_delete_of(origin: object, model: type[Model]) -> bool:
     return isinstance(origin, model)
 
 
-def _delete_or_archive_emptied_groups_upward_from(group_id: int, trigger: str) -> None:
+def _delete_or_archive_emptied_groups_upward_from(
+    group_id: int, trigger: str, archived_object_tag_ids: set[int] | None = None
+) -> None:
     """
     Walk up from ``group_id``, deleting or archiving each group left with no live children.
+
+    When ``archived_object_tag_ids`` is given, the live criteria in the group that use those ObjectTags are archived
+    first, under the same lock and in the same savepoint as the walk, so a failure leaves them live.
 
     Does nothing if the group is already gone.
     Any failure other than a database ``OperationalError`` is logged and swallowed.
@@ -57,23 +75,29 @@ def _delete_or_archive_emptied_groups_upward_from(group_id: int, trigger: str) -
         with transaction.atomic():
             # The Tag row lock closes two races: a rule created into a group this cleanup is deleting, and two
             # cleanups that each see the other's group and stop, leaving an empty group behind. No constraint can
-            # express "this group has no children". CBE writers lock the Tag first, but here the delete already holds
-            # ObjectTag or CourseRun rows, and one delete locks a Tag per competency it touches. So this can deadlock
-            # with a CBE writer or with another delete: the database fails one side with an OperationalError
-            # (MySQL 1213) and no data is corrupted.
+            # express "this group has no children". CBE writers lock the Tag first, but here the delete or archive
+            # already holds ObjectTag or CourseRun rows, and one of them locks a Tag per competency it touches. So
+            # this can deadlock with a CBE writer or with another delete: the database fails one side with an
+            # OperationalError (MySQL 1213) and no data is corrupted.
             if Tag.objects.select_for_update().filter(pk=group.tag_id).first() is None:
                 return
             # Re-read under the lock: a concurrent cleanup may have removed or changed the lineage.
             group = groups.filter(pk=group_id).first()
             if group is None:
                 return
+            if archived_object_tag_ids:
+                live_criteria = CompetencyCriterion.objects.filter(
+                    group_id=group.pk, object_tag_id__in=archived_object_tag_ids, archived=False
+                )
+                for criterion in live_criteria:
+                    _write_criterion_archived(criterion, None)
             _cascade_remove_from_group(group, None)
     except OperationalError:
         # Any OperationalError, such as a deadlock or a lock wait timeout, can leave the surrounding transaction
         # unusable, so swallowing it would only move the error to the next statement.
         raise
     except Exception:  # pylint: disable=broad-exception-caught
-        # A failure here must not roll back the deletion that triggered the signal. The savepoint undoes
+        # A failure here must not roll back the delete or archive that triggered the signal. The savepoint undoes
         # any partial work, so the groups are left as they were.
         log.warning(
             "Group cleanup failed after %s; CompetencyCriteriaGroup left in place: %s",
@@ -81,6 +105,99 @@ def _delete_or_archive_emptied_groups_upward_from(group_id: int, trigger: str) -
             group_id,
             exc_info=True,
         )
+
+
+def _archive_criteria_tree(root_id: int, tag_id: int, trigger: str) -> None:
+    """
+    Archive the whole criteria tree under the root group ``root_id`` of the competency ``tag_id``.
+
+    Runs in its own savepoint under the competency's ``Tag`` row lock, so a failure undoes only this competency.
+    Does nothing if the tag or the root is already gone.
+    Any failure other than a database ``OperationalError`` is logged and swallowed.
+    """
+    groups = CompetencyCriteriaGroup.objects
+    try:
+        with transaction.atomic():
+            # Two races, which no constraint can prevent, because a constraint can't compare a criterion with the
+            # state of the groups above it in other rows, or limit how often a row is archived:
+            # - A concurrent archive of the same tree. Without the lock both archives would read the same rows as
+            #   unarchived and each write them, adding duplicate history rows.
+            # - A concurrent create of a criterion in the tree. Without the lock it could commit after this reads
+            #   the subtree, leaving an unarchived criterion under archived groups. With it, the create either
+            #   commits first and is archived here, or waits, finds the root archived and reactivates it. So for a
+            #   course with no course-level group, it still creates a live rule under the archived tag.
+            # Lock order: CBE writers lock the Tag before any other row. For tags_archived, the archive's UPDATE
+            # already holds this Tag row's lock, so taking it again waits for nothing. For taxonomies_archived, the
+            # archive already holds the Taxonomy row and takes the Tags after it, one per competency in tag_id
+            # order. A create locks its Tag and then inserts an ObjectTag, whose foreign key needs the Taxonomy row,
+            # so the two can deadlock: the database fails one side with an OperationalError (MySQL 1213) and no data
+            # is corrupted. Either way, the ObjectTags are locked after the Tag, as CBE writers do.
+            Tag.objects.select_for_update().filter(pk=tag_id).first()
+            # Re-read under the lock: a concurrent writer may have removed the root.
+            root = groups.filter(pk=root_id).first()
+            if root is None:
+                return
+            subtree_ids, criteria = _competency_criteria_subtree(root)
+            _archive_competency_criteria_subtree(root, subtree_ids, criteria, None)
+    except OperationalError:
+        # Any OperationalError, such as a deadlock or a lock wait timeout, can leave the surrounding transaction
+        # unusable, so swallowing it would only move the error to the next statement.
+        raise
+    except Exception:  # pylint: disable=broad-exception-caught
+        # A failure here must not roll back the archive that triggered the signal, or stop the other competencies.
+        # The savepoint undoes any partial work, so this competency's groups are left as they were.
+        log.warning(
+            "Group cleanup failed after %s; CompetencyCriteriaGroup left in place: %s",
+            trigger,
+            root_id,
+            exc_info=True,
+        )
+
+
+def _archive_criteria_trees(roots: QuerySet, trigger_for: Callable[[int, int], str]) -> None:
+    """
+    Archive the whole criteria tree of each competency whose root group is in ``roots``, in ``tag_id`` order.
+
+    Each competency is handled in its own savepoint, under its ``Tag`` row lock. Every live group and criterion is
+    archived and none is deleted, including a group with no learner progress, so an administrator's tag removal
+    never loses an authored rule. The ObjectTags that only the archived criteria use are archived too, as ADR 0003
+    Decision 3 requires. They are locked against deletion first, so the delete that follows archives them. A group
+    or criterion that is already archived is not written again.
+
+    Archiving those ObjectTags sends ``object_tags_archived`` while this receiver is still running. The receiver of
+    that signal finds no live criterion on them and does nothing.
+
+    ``trigger_for`` maps a ``(tag_id, taxonomy_id)`` pair to the trigger text that goes in the failure log.
+    """
+    for root_id, tag_id, taxonomy_id in roots.order_by("tag_id").values_list("pk", "tag_id", "tag__taxonomy_id"):
+        _archive_criteria_tree(root_id, tag_id, trigger_for(tag_id, taxonomy_id))
+
+
+@receiver(tags_archived, sender=Tag)
+def _archive_criteria_trees_of_archived_tags(tag_ids: list[int], **kwargs) -> None:
+    """
+    Archive the whole criteria tree of each competency whose tag was just archived.
+
+    The tagging app sends ``tags_archived`` inside the transaction that archived the rows. Ids of tags that are not
+    archived are ignored. A competency's tree is the root group of its tag and every group and criterion beneath it.
+    """
+    roots = CompetencyCriteriaGroup.objects.filter(parent__isnull=True, tag_id__in=tag_ids, tag__archived=True)
+    _archive_criteria_trees(roots, lambda tag_id, _taxonomy_id: f"Tag {tag_id} archived")
+
+
+@receiver(taxonomies_archived, sender=Taxonomy)
+def _archive_criteria_trees_of_archived_taxonomies(taxonomy_ids: list[int], **kwargs) -> None:
+    """
+    Archive the whole criteria tree of each competency whose taxonomy was just archived.
+
+    The tagging app sends ``taxonomies_archived`` inside the transaction that archived the rows. Ids of taxonomies
+    that are not archived are ignored. The archive holds the ``Tag`` row lock of every competency in the taxonomy
+    until the surrounding transaction ends.
+    """
+    roots = CompetencyCriteriaGroup.objects.filter(
+        parent__isnull=True, tag__taxonomy_id__in=taxonomy_ids, tag__taxonomy__archived=True
+    )
+    _archive_criteria_trees(roots, lambda _tag_id, taxonomy_id: f"Taxonomy {taxonomy_id} archived")
 
 
 @receiver(post_delete, sender=CompetencyCriterion)
@@ -99,6 +216,29 @@ def _clean_up_groups_after_criterion_deleted_with_object_tag(
         instance.group_id,
         f"CompetencyCriterion {instance.pk} deleted with ObjectTag {instance.object_tag_id}",
     )
+
+
+@receiver(object_tags_archived, sender=ObjectTag)
+def _archive_criteria_and_emptied_groups_of_archived_object_tags(object_tag_ids: list[int], **kwargs) -> None:
+    """
+    Archive the live criteria that use newly archived ``ObjectTag`` rows, and each group left with no live children.
+
+    The tagging app sends this signal, inside the transaction that archived the ObjectTags, when it removes a
+    deletion-locked ``ObjectTag``. The criteria on it survive the removal, so they are archived here. Tagging the
+    content again revives the ObjectTag and leaves the criteria archived.
+
+    The live criteria are read before any lock is taken, and the receiver returns when there are none. Each
+    group is cleaned up in its own savepoint, under its ``Tag`` row lock, in ``(tag_id, group_id)`` order.
+    """
+    object_tag_ids_by_group: dict[tuple[int, int], set[int]] = {}
+    for tag_id, group_id, object_tag_id in CompetencyCriterion.objects.filter(
+        object_tag_id__in=object_tag_ids, object_tag__archived=True, archived=False
+    ).values_list("group__tag_id", "group_id", "object_tag_id"):
+        object_tag_ids_by_group.setdefault((tag_id, group_id), set()).add(object_tag_id)
+    for (_tag_id, group_id), group_object_tag_ids in sorted(object_tag_ids_by_group.items()):
+        _delete_or_archive_emptied_groups_upward_from(
+            group_id, f"ObjectTags {sorted(group_object_tag_ids)} archived", group_object_tag_ids
+        )
 
 
 @receiver(pre_delete, sender=CompetencyCriteriaGroup)

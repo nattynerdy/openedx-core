@@ -10,6 +10,25 @@ from unittest.mock import MagicMock, patch
 
 from django.db import connection
 from django.db.models import Model, QuerySet
+from django.dispatch import Signal
+
+
+@contextmanager
+def received(signal: Signal, sender: type | None = None) -> Iterator[list[dict[str, Any]]]:
+    """
+    Connect a throwaway receiver to ``signal`` and yield the list of keyword arguments of each send.
+    """
+    calls: list[dict[str, Any]] = []
+
+    def receiver(**kwargs: Any) -> None:
+        calls.append(kwargs)
+
+    signal.connect(receiver, sender=sender, weak=False, dispatch_uid=f"test-{id(receiver)}")
+    try:
+        yield calls
+    finally:
+        signal.disconnect(receiver, sender=sender, dispatch_uid=f"test-{id(receiver)}")
+
 
 # Patch target for the task call that queues CONTENT_OBJECT_ASSOCIATIONS_CHANGED events for a list of object ids.
 OBJECT_IDS_TASK_PATCH_TARGET = (

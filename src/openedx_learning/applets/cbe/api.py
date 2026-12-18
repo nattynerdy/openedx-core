@@ -1318,9 +1318,11 @@ def _cascade_remove_from_group(group: CompetencyCriteriaGroup, user: UserType | 
         _cascade_remove_from_group(parent, user)
 
 
-def _write_criterion_archived(criterion: CompetencyCriterion, user: UserType) -> bool:
+def _write_criterion_archived(criterion: CompetencyCriterion, user: UserType | None) -> bool:
     """
     Archive ``criterion`` in place, recording ``user`` in its history, without cascading to its group.
+
+    ``user`` may be ``None``, for an archive that no user asked for.
 
     Returns False and writes nothing if ``criterion`` is already archived, so a repeat call adds no history row.
     """
@@ -1499,9 +1501,18 @@ def _archive_competency_criteria_subtree(
     target_group: CompetencyCriteriaGroup,
     all_group_ids: set[int],
     criteria: list[CompetencyCriterion],
-    user: UserType,
+    user: UserType | None,
 ) -> None:
-    """Archive the subtree's groups and criteria, archive or delete its unused ObjectTags, then cascade above it."""
+    """
+    Archive the subtree's groups and criteria, archive or delete its unused ObjectTags, then cascade above it.
+
+    ``user`` is recorded in the history of every row written. It may be ``None``, for an archive that no user asked
+    for.
+
+    Only the ObjectTags of the criteria this call archives are archived or deleted. A criterion that was already
+    archived had its ObjectTag handled then. Tagging the object again may have revived that ObjectTag since, which
+    this call must not undo.
+    """
     object_tag_ids = {criterion.object_tag_id for criterion in criteria}
     # Take the row locks of the subtree's ObjectTags, in primary key order, before any criterion is archived. A
     # grade write and the tagging app's delete both lock an ObjectTag before its criterion, and archiving the
@@ -1511,14 +1522,17 @@ def _archive_competency_criteria_subtree(
         ObjectTag.objects.select_for_update().filter(pk__in=object_tag_ids).order_by("pk").values_list("pk", flat=True)
     )
     # The criteria are written without #674's per-criterion cascade: every group in the subtree is archived
-    # here, and the one upward walk below covers the target's ancestors. The subtree's ObjectTags are
+    # here, and the one upward walk below covers the target's ancestors. The ObjectTags of the criteria written are
     # archived or deleted after the archive when no active criterion uses them, so an assignment nothing
     # measures stops showing the tag.
     for group in CompetencyCriteriaGroup.objects.filter(id__in=all_group_ids, archived=False):
         _archive_group(group, user)
+    written_object_tag_ids: set[int] = set()
     for criterion in criteria:
-        _write_criterion_archived(criterion, user)
-    _archive_or_delete_unused_object_tags(object_tag_ids)
+        criterion_was_archived_now = _write_criterion_archived(criterion, user)
+        if criterion_was_archived_now:
+            written_object_tag_ids.add(criterion.object_tag_id)
+    _archive_or_delete_unused_object_tags(written_object_tag_ids)
     if target_group.parent is not None:
         _cascade_remove_from_group(target_group.parent, user)
 
@@ -1603,9 +1617,11 @@ def delete_or_archive_competency_criteria_group(group_id: int, user: UserType) -
     if any does. Either way, each ancestor left with no live children is then hard-deleted or
     archived, as for a criterion delete (ADR-0002 Decision 2).
 
-    Only the ObjectTags of the subtree's criteria are touched, hard delete or archive alike, and
-    each is kept while an active criterion uses it, archived when only archived criteria do, and otherwise
-    deleted, or archived if it was already locked; no other ObjectTag on the object is changed.
+    Only the ObjectTags of the subtree's criteria are touched. On a hard delete, each one is kept while an active
+    criterion uses it, archived when only archived criteria do, and otherwise deleted, or archived if it was
+    already locked. On an archive, the same rule applies to the ObjectTags of the criteria this call archives. The
+    ObjectTag of a criterion that was already archived is left as it is, including one revived by tagging the
+    content again. No other ObjectTag on the object is changed.
 
     The first read and the permission check run before any lock. The rest runs in one transaction that
     first takes a row lock on the competency's Tag row, the same lock a create or a criterion

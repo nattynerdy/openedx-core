@@ -13,13 +13,13 @@ from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import DatabaseError, IntegrityError, models, transaction
 from django.db.models import F, Q, Value
 from django.db.models.functions import Concat, Length, Replace, Substr
-from django.dispatch import Signal
 from django.utils.functional import cached_property
 from django.utils.translation import gettext_lazy as _
 
 from openedx_django_lib.fields import MultiCollationTextField, case_insensitive_char_field, case_sensitive_char_field
 
 from ..data import TagDataQuerySet
+from ..signals import object_tags_archived, tags_archived
 from .utils import RESERVED_TAG_CHARS, tag_external_id_candidate
 
 # Maximum depth of tags that can be created. Internally, the system has no depth limits, but for reasonable performance
@@ -100,6 +100,9 @@ class ObjectTagQuerySet(models.QuerySet["ObjectTag"]):
         A deletion-locked object tag is kept in the database with ``archived=True``, because something outside the
         tagging app depends on it. Archived object tags are counted as deleted in the result.
 
+        Sends :data:`~openedx_tagging.signals.object_tags_archived` with the ids of the object tags this call
+        archived, other than ones that were already archived. It is sent last, inside the transaction.
+
         :return: Django's ``(total, {model_label: count})`` result, counting archived object tags as deleted.
         """
         _, delete_result = _archive_or_delete_object_tags(self)
@@ -118,8 +121,11 @@ def _archive_or_delete_object_tags(object_tags: ObjectTagQuerySet) -> tuple[list
     This is a module-level function so that ``ObjectTagQuerySet.delete()`` and ``ObjectTag.delete()`` can share it
     without calling each other's private methods.
 
-    :return: The ids of the archived object tags, and Django's ``(total, {model_label: count})`` delete result with
-        archived object tags counted as deleted.
+    Sends :data:`~openedx_tagging.signals.object_tags_archived` as the last step of the transaction, with the ids of
+    the object tags that were not already archived.
+
+    :return: The ids of the archived object tags, including ones that were already archived, and Django's
+        ``(total, {model_label: count})`` delete result with archived object tags counted as deleted.
     """
     # A model with a cascading foreign key to ObjectTag makes Django read the rows and then delete them by
     # primary key, so a `deletion_locked=False` filter would only be checked at read time. Locking the rows
@@ -138,12 +144,16 @@ def _archive_or_delete_object_tags(object_tags: ObjectTagQuerySet) -> tuple[list
         )
         # ``deletion_locked`` is a marker that an object tag must be archived instead of deleted. It is not a
         # database lock.
-        deletion_locked_by_id = dict(row_locking_queryset.values_list("pk", "deletion_locked"))
         ids_to_archive = []
+        newly_archived_ids = []
         ids_to_delete = []
-        for object_tag_id, deletion_locked in deletion_locked_by_id.items():
+        for object_tag_id, deletion_locked, archived in row_locking_queryset.values_list(
+            "pk", "deletion_locked", "archived"
+        ):
             if deletion_locked:
                 ids_to_archive.append(object_tag_id)
+                if not archived:
+                    newly_archived_ids.append(object_tag_id)
             else:
                 ids_to_delete.append(object_tag_id)
 
@@ -152,6 +162,8 @@ def _archive_or_delete_object_tags(object_tags: ObjectTagQuerySet) -> tuple[list
         deleted_count, deleted_count_by_model = models.QuerySet.delete(
             object_tags.model.objects.filter(pk__in=ids_to_delete)
         )
+        if newly_archived_ids:
+            object_tags_archived.send(sender=ObjectTag, object_tag_ids=sorted(newly_archived_ids))
 
     if archived_count:
         model_label = object_tags.model._meta.label
@@ -401,10 +413,6 @@ class TagIsArchived(Tag.DoesNotExist):
 
 Tag.IsArchived = TagIsArchived
 
-
-# Sent by Taxonomy.delete_tags() with ``tag_ids``, the tags it has just archived. signal_handlers.py receives it,
-# because importing tasks.py here would be circular.
-_tags_archived_signal = Signal()
 
 _T = TypeVar("_T")
 
@@ -897,6 +905,9 @@ class Taxonomy(models.Model):
         A tag is archived instead if it, or any tag beneath it, has a deletion-locked association (``ObjectTag``).
         The content objects that carry a newly archived tag are notified once the transaction commits.
 
+        Sends :data:`~openedx_tagging.signals.tags_archived` with the ids of the tags this call newly archives, if
+        there are any.
+
         :raises ValueError: If the taxonomy is free-text or read-only, if a value is not a tag of this taxonomy, or
             if a tag has unarchived sub-tags, at any depth, and `with_subtags` is not `True`.
         :raises ConcurrentDeleteError: If tags or deletion locks kept being added beneath these tags on every
@@ -936,13 +947,6 @@ class Taxonomy(models.Model):
         )
         if tag_ids_to_archive:
             self.tag_set.filter(id__in=tag_ids_to_archive).update(archived=True)
-            # A bulk update sends no model signal, so the archive is announced here. Tags that were already archived
-            # are skipped, because this call changes nothing about them.
-            newly_archived_ids = [
-                tag_id for tag_id in tag_ids_to_archive if not tags_to_remove_by_id[tag_id].archived
-            ]
-            if newly_archived_ids:
-                _tags_archived_signal.send(sender=Taxonomy, tag_ids=newly_archived_ids)
 
         if tag_ids_to_delete:
             # Deleting a tag clears the tag of its associations. A deletion-locked association in this taxonomy
@@ -972,6 +976,14 @@ class Taxonomy(models.Model):
         tags_beneath_archived_tags = self.tag_set.filter(parent_id__in=tag_ids_to_archive)
         if tag_ids_to_archive and tags_beneath_archived_tags.exclude(id__in=tag_ids_to_archive).exists():
             raise _ConcurrentWrite("A tag was added beneath a tag being archived.")
+
+        # A bulk update sends no model signal, so the archive is announced here, as the last step. Tags that were
+        # already archived are skipped, because this call changes nothing about them.
+        newly_archived_ids = sorted(
+            tag_id for tag_id in tag_ids_to_archive if not tags_to_remove_by_id[tag_id].archived
+        )
+        if newly_archived_ids:
+            tags_archived.send(sender=Tag, tag_ids=newly_archived_ids)
 
     def _get_tags_and_all_their_subtags_by_id(self, tags: list[str], with_subtags: bool) -> dict[int, Tag]:
         """
@@ -1156,6 +1168,9 @@ class ObjectTag(models.Model):
 
         A deletion-locked object tag is kept in the database, and ``self.archived`` is set to match. Archiving
         is counted as a deletion in the result. ``using`` is ignored.
+
+        Sends :data:`~openedx_tagging.signals.object_tags_archived` if this call archives it, and it was not
+        already archived.
 
         :raises ValueError: If the object tag hasn't been saved.
         """
