@@ -905,6 +905,9 @@ class Taxonomy(models.Model):
         A tag is archived instead if it, or any tag beneath it, has a deletion-locked association (``ObjectTag``).
         The content objects that carry a newly archived tag are notified once the transaction commits.
 
+        Sends :data:`~openedx_tagging.signals.tags_archived` with the ids of the tags this call newly archives, if
+        there are any.
+
         :raises ValueError: If the taxonomy is free-text or read-only, if a value is not a tag of this taxonomy, or
             if a tag has unarchived sub-tags, at any depth, and `with_subtags` is not `True`.
         :raises ConcurrentDeleteError: If tags or deletion locks kept being added beneath these tags on every

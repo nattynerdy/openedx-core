@@ -1208,6 +1208,7 @@ class TestImportExportApi(TestImportExportMixin, TestCase):
         assert child.parent.value == "Archived Parent"
 
 
+@ddt.ddt
 class TestImportAcceptanceScenarios(TestCase):
     """
     The #673 and #858 acceptance scenarios, run as the import wizard runs them: a full replace
@@ -1942,7 +1943,7 @@ class TestImportAcceptanceScenarios(TestCase):
                 )
                 assert log.count("is renamed to") == 1
 
-    def _lock(self, pks: dict[str, int], external_id: str) -> int:
+    def _tag_object_and_deletion_lock_its_object_tag(self, pks: dict[str, int], external_id: str) -> int:
         """
         Tag a content object with the tag and lock that association against deletion.
         """
@@ -1956,7 +1957,7 @@ class TestImportAcceptanceScenarios(TestCase):
         archived with its association intact, and sends ``tags_archived`` with the tag's id.
         """
         pks = self._seed([TagItem(id="COMP-A", value="Alpha"), TagItem(id="COMP-B", value="Beta")])
-        object_tag_pk = self._lock(pks, "COMP-A")
+        object_tag_pk = self._tag_object_and_deletion_lock_its_object_tag(pks, "COMP-A")
 
         with received(tags_archived, sender=Tag) as calls:
             result, _log, _plan = self._import([TagItem(id="COMP-B", value="Beta")])
@@ -1985,7 +1986,7 @@ class TestImportAcceptanceScenarios(TestCase):
         Importing the same file again leaves the archived tag untouched and sends nothing.
         """
         pks = self._seed([TagItem(id="COMP-A", value="Alpha"), TagItem(id="COMP-B", value="Beta")])
-        self._lock(pks, "COMP-A")
+        self._tag_object_and_deletion_lock_its_object_tag(pks, "COMP-A")
         rows = [TagItem(id="COMP-B", value="Beta")]
         assert self._import(rows)[0]
 
@@ -2012,7 +2013,8 @@ class TestImportAcceptanceScenarios(TestCase):
         assert result
         assert Tag.objects.get(pk=pks["COMP-A"]).archived is True
 
-    def test_import_replace_omitting_a_parent_and_child_together_succeeds(self) -> None:
+    @ddt.data(True, False)
+    def test_import_replace_omitting_a_parent_and_child_together_succeeds(self, locked: bool) -> None:
         """
         Omitting a parent and its child together succeeds: the child's locked association archives
         both, and without a lock both are deleted.
@@ -2020,44 +2022,39 @@ class TestImportAcceptanceScenarios(TestCase):
         rows = [TagItem(id="COMP-P", value="Parent"), TagItem(id="COMP-K", value="Kid", parent_id="COMP-P")]
         kept = [TagItem(id="COMP-B", value="Beta")]
         pks = self._seed(rows + kept)
-        self._lock(pks, "COMP-K")
+        if locked:
+            self._tag_object_and_deletion_lock_its_object_tag(pks, "COMP-K")
 
         with received(tags_archived) as calls:
             result, _log, _plan = self._import(kept)
 
         assert result
-        assert Tag.objects.get(pk=pks["COMP-P"]).archived is True
-        assert Tag.objects.get(pk=pks["COMP-K"]).archived is True
-        assert sorted(tag_id for call in calls for tag_id in call["tag_ids"]) == sorted(
-            [pks["COMP-P"], pks["COMP-K"]]
-        )
-
-        with self.subTest(locked=False):
-            plain_pks = self._seed(
-                [TagItem(id="COMP-Q", value="Quark"), TagItem(id="COMP-R", value="Rho", parent_id="COMP-Q")] + kept
+        if locked:
+            assert Tag.objects.get(pk=pks["COMP-P"]).archived is True
+            assert Tag.objects.get(pk=pks["COMP-K"]).archived is True
+            assert sorted(tag_id for call in calls for tag_id in call["tag_ids"]) == sorted(
+                [pks["COMP-P"], pks["COMP-K"]]
             )
-            with received(tags_archived) as calls:
-                result, _log, _plan = self._import(kept)
-            assert result
-            assert not Tag.objects.filter(pk__in=[plain_pks["COMP-Q"], plain_pks["COMP-R"]]).exists()
+        else:
+            assert not Tag.objects.filter(pk__in=[pks["COMP-P"], pks["COMP-K"]]).exists()
             assert not calls
 
-    def test_import_replace_propagates_a_delete_tags_failure(self) -> None:
+    @ddt.data(ValueError, Tag.DoesNotExist)
+    def test_import_replace_propagates_a_delete_tags_failure(self, error_class: type[Exception]) -> None:
         """
         An exception from ``delete_tags()`` fails the import and is recorded on the task, whatever its type.
         """
         pks = self._seed([TagItem(id="COMP-A", value="Alpha"), TagItem(id="COMP-B", value="Beta")])
         rows = [TagItem(id="COMP-B", value="Beta")]
 
-        for error in (ValueError("delete_tags boom"), Tag.DoesNotExist("delete_tags boom")):
-            with self.subTest(error=type(error).__name__):
-                with mock.patch.object(Taxonomy, "delete_tags", side_effect=error):
-                    result, task, plan = import_export_api.import_tags(
-                        self.taxonomy, self._render(rows, ParserFormat.JSON), ParserFormat.JSON, replace=True,
-                    )
+        error = error_class("delete_tags boom")
+        with mock.patch.object(Taxonomy, "delete_tags", side_effect=error):
+            result, task, plan = import_export_api.import_tags(
+                self.taxonomy, self._render(rows, ParserFormat.JSON), ParserFormat.JSON, replace=True,
+            )
 
-                assert not result
-                assert plan is None
-                assert task.status == TagImportTaskState.ERROR.value
-                assert "delete_tags boom" in task.log
-                assert Tag.objects.filter(pk=pks["COMP-A"]).exists()
+        assert not result
+        assert plan is None
+        assert task.status == TagImportTaskState.ERROR.value
+        assert "delete_tags boom" in task.log
+        assert Tag.objects.filter(pk=pks["COMP-A"]).exists()

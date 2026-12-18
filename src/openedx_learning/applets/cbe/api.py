@@ -1322,8 +1322,7 @@ def _write_criterion_archived(criterion: CompetencyCriterion, user: UserType | N
     """
     Archive ``criterion`` in place, recording ``user`` in its history, without cascading to its group.
 
-    ``user`` may be ``None``, for an archive that no user asked for. See ``_set_history_user()`` for what the
-    history then records.
+    ``user`` may be ``None``, for an archive that no user asked for.
 
     Returns False and writes nothing if ``criterion`` is already archived, so a repeat call adds no history row.
     """
@@ -1508,7 +1507,7 @@ def _archive_competency_criteria_subtree(
     Archive the subtree's groups and criteria, archive or delete its unused ObjectTags, then cascade above it.
 
     ``user`` is recorded in the history of every row written. It may be ``None``, for an archive that no user asked
-    for. See ``_set_history_user()`` for what the history then records.
+    for.
 
     Only the ObjectTags of the criteria this call archives are archived or deleted. A criterion that was already
     archived had its ObjectTag handled then. Tagging the object again may have revived that ObjectTag since, which
@@ -1528,9 +1527,11 @@ def _archive_competency_criteria_subtree(
     # measures stops showing the tag.
     for group in CompetencyCriteriaGroup.objects.filter(id__in=all_group_ids, archived=False):
         _archive_group(group, user)
-    written_object_tag_ids = {
-        criterion.object_tag_id for criterion in criteria if _write_criterion_archived(criterion, user)
-    }
+    written_object_tag_ids: set[int] = set()
+    for criterion in criteria:
+        criterion_was_archived_now = _write_criterion_archived(criterion, user)
+        if criterion_was_archived_now:
+            written_object_tag_ids.add(criterion.object_tag_id)
     _archive_or_delete_unused_object_tags(written_object_tag_ids)
     if target_group.parent is not None:
         _cascade_remove_from_group(target_group.parent, user)

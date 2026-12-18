@@ -3,8 +3,8 @@ Signals sent by the tagging app.
 
 UNSTABLE: these signals are new, so their names and payloads may change without a deprecation cycle.
 
-Each signal is sent with ``send()`` as the last step of the transaction that archived the rows, so a receiver
-runs inside that transaction. The contract is the same for all three:
+Each signal is sent with ``send()`` as the last step of the operation that archived the rows, inside its
+transaction, so a receiver runs inside that transaction. The contract is the same for all three:
 
 - A receiver exception propagates to the caller and rolls back the archive.
 - A receiver whose effects are not transactional, such as enqueuing a Celery task or emitting an event, must defer

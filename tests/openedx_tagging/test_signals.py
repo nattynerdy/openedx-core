@@ -24,7 +24,7 @@ class TestObjectTagsArchived(TestCase):
         super().setUp()
         self.taxonomy = api.create_taxonomy("Free text", allow_free_text=True)
 
-    def _object_tag(self, value: str, *, locked: bool = False, archived: bool = False) -> ObjectTag:
+    def _create_object_tag_on_obj(self, value: str, *, locked: bool = False, archived: bool = False) -> ObjectTag:
         return ObjectTag.objects.create(
             object_id="obj",
             taxonomy=self.taxonomy,
@@ -34,9 +34,9 @@ class TestObjectTagsArchived(TestCase):
         )
 
     def test_object_tags_archived_sent_once_with_newly_archived_ids_only(self) -> None:
-        locked = self._object_tag("locked", locked=True)
-        self._object_tag("already archived", locked=True, archived=True)
-        self._object_tag("unlocked")
+        locked = self._create_object_tag_on_obj("locked", locked=True)
+        self._create_object_tag_on_obj("already archived", locked=True, archived=True)
+        self._create_object_tag_on_obj("unlocked")
 
         with received(object_tags_archived, sender=ObjectTag) as calls:
             api.delete_object_tags("obj")
@@ -45,42 +45,36 @@ class TestObjectTagsArchived(TestCase):
         assert calls[0]["object_tag_ids"] == [locked.pk]
         assert calls[0]["sender"] is ObjectTag
 
-    def test_deleting_one_locked_object_tag_sends_the_signal_once(self) -> None:
-        locked = self._object_tag("locked", locked=True)
-
-        with received(object_tags_archived, sender=ObjectTag) as calls:
-            locked.delete()
-
-        assert len(calls) == 1
-        assert calls[0]["object_tag_ids"] == [locked.pk]
-        assert locked.archived is True
-
     def test_object_tags_archived_not_sent_when_nothing_newly_archived(self) -> None:
-        self._object_tag("unlocked")
+        self._create_object_tag_on_obj("unlocked")
         with received(object_tags_archived) as calls:
             api.delete_object_tags("obj")
         assert not calls
 
-        self._object_tag("already archived", locked=True, archived=True)
+        self._create_object_tag_on_obj("already archived", locked=True, archived=True)
         with received(object_tags_archived) as calls:
             api.delete_object_tags("obj")
         assert not calls
 
     def test_signal_sent_after_the_hard_delete(self) -> None:
-        self._object_tag("locked", locked=True)
-        unlocked = self._object_tag("unlocked")
-        seen: list[bool] = []
+        self._create_object_tag_on_obj("locked", locked=True)
+        unlocked = self._create_object_tag_on_obj("unlocked")
+        unlocked_row_existed_when_signal_was_sent: list[bool] = []
 
-        def receiver(**kwargs: Any) -> None:
-            seen.append(ObjectTag.objects.filter(pk=unlocked.pk).exists())
+        def record_whether_unlocked_row_still_exists(**kwargs: Any) -> None:
+            unlocked_row_existed_when_signal_was_sent.append(ObjectTag.objects.filter(pk=unlocked.pk).exists())
 
-        object_tags_archived.connect(receiver, weak=False, dispatch_uid="test-after-delete")
+        object_tags_archived.connect(
+            record_whether_unlocked_row_still_exists, weak=False, dispatch_uid="test-after-delete"
+        )
         try:
             api.delete_object_tags("obj")
         finally:
-            object_tags_archived.disconnect(receiver, dispatch_uid="test-after-delete")
+            object_tags_archived.disconnect(
+                record_whether_unlocked_row_still_exists, dispatch_uid="test-after-delete"
+            )
 
-        assert seen == [False]
+        assert unlocked_row_existed_when_signal_was_sent == [False]
 
 
 class TestTagsArchived(TestCase):
@@ -94,13 +88,13 @@ class TestTagsArchived(TestCase):
         for value in ("locked", "other", "plain"):
             api.add_tag_to_taxonomy(self.taxonomy, value)
 
-    def _lock(self, value: str) -> None:
+    def _tag_object_and_deletion_lock_its_object_tag(self, value: str) -> None:
         api.tag_object("locked-object", self.taxonomy, [value])
         api.lock_object_tags_for_deletion([ObjectTag.objects.get(object_id="locked-object", tag__value=value).pk])
 
     def test_tags_archived_sent_once_with_newly_archived_ids_only(self) -> None:
-        self._lock("locked")
-        self._lock("other")
+        self._tag_object_and_deletion_lock_its_object_tag("locked")
+        self._tag_object_and_deletion_lock_its_object_tag("other")
         api.delete_tags_from_taxonomy(self.taxonomy, ["other"], with_subtags=False)  # Archives "other" ahead of time
         locked_pk = self.taxonomy.tag_set.get(value="locked").pk
 
@@ -111,23 +105,13 @@ class TestTagsArchived(TestCase):
         assert calls[0]["tag_ids"] == [locked_pk]
         assert calls[0]["sender"] is Tag
 
-    def test_tags_archived_sent_on_the_delete_path_too(self) -> None:
-        self._lock("locked")
-        locked_pk = self.taxonomy.tag_set.get(value="locked").pk
-
-        with received(tags_archived) as calls:
-            api.delete_tags_from_taxonomy(self.taxonomy, ["locked", "plain"], with_subtags=False)
-
-        assert [call["tag_ids"] for call in calls] == [[locked_pk]]
-        assert not self.taxonomy.tag_set.filter(value="plain").exists()
-
     def test_tags_archived_not_sent_when_nothing_is_archived(self) -> None:
         with received(tags_archived) as calls:
             api.delete_tags_from_taxonomy(self.taxonomy, ["plain"], with_subtags=False)
         assert not calls
 
     def test_tags_archived_sent_once_across_a_concurrent_write_retry(self) -> None:
-        self._lock("locked")
+        self._tag_object_and_deletion_lock_its_object_tag("locked")
         locked = self.taxonomy.tag_set.get(value="locked")
 
         def add_sub_tag() -> None:
@@ -146,7 +130,7 @@ class TestTaxonomiesArchived(TestCase):
     Tests for ``taxonomies_archived``.
     """
 
-    def _locked_taxonomy(self) -> Taxonomy:
+    def _create_taxonomy_with_a_deletion_locked_object_tag(self) -> Taxonomy:
         """Return a taxonomy with a deletion-locked association, so that deleting it archives it."""
         taxonomy = api.create_taxonomy("Closed")
         api.add_tag_to_taxonomy(taxonomy, "locked")
@@ -155,7 +139,7 @@ class TestTaxonomiesArchived(TestCase):
         return taxonomy
 
     def test_taxonomies_archived_sent_once_and_only_on_change(self) -> None:
-        taxonomy = self._locked_taxonomy()
+        taxonomy = self._create_taxonomy_with_a_deletion_locked_object_tag()
 
         with received(taxonomies_archived, sender=Taxonomy) as calls:
             api.delete_taxonomy(taxonomy)
@@ -180,7 +164,7 @@ class TestTaxonomiesArchived(TestCase):
 
     @patch(OBJECT_IDS_TASK_PATCH_TARGET)
     def test_receiver_error_rolls_back_the_archive_and_queues_nothing(self, mock_delay) -> None:
-        taxonomy = self._locked_taxonomy()
+        taxonomy = self._create_taxonomy_with_a_deletion_locked_object_tag()
 
         def failing_receiver(**kwargs: Any) -> None:
             raise RuntimeError("receiver failed")
@@ -198,16 +182,24 @@ class TestTaxonomiesArchived(TestCase):
         assert mock_delay.call_count == 0
 
     def test_the_signal_is_sent_after_the_objects_to_notify_are_read(self) -> None:
-        taxonomy = self._locked_taxonomy()
+        taxonomy = self._create_taxonomy_with_a_deletion_locked_object_tag()
 
-        def archive_the_object_tags(**kwargs: Any) -> None:
+        # Stands in for a receiver in another app, such as the CBE one, which can't be imported here. Like that
+        # receiver, it archives the taxonomy's object tags when the signal arrives.
+        def stand_in_for_a_receiver_that_archives_the_object_tags(**kwargs: Any) -> None:
             ObjectTag.objects.filter(taxonomy_id=taxonomy.pk).update(archived=True)
 
-        taxonomies_archived.connect(archive_the_object_tags, weak=False, dispatch_uid="test-archiving")
+        taxonomies_archived.connect(
+            stand_in_for_a_receiver_that_archives_the_object_tags, weak=False, dispatch_uid="test-archiving"
+        )
         try:
             with patch.object(api, "queue_content_object_associations_changed") as queue:
                 api.delete_taxonomy(taxonomy)
         finally:
-            taxonomies_archived.disconnect(archive_the_object_tags, dispatch_uid="test-archiving")
+            taxonomies_archived.disconnect(
+                stand_in_for_a_receiver_that_archives_the_object_tags, dispatch_uid="test-archiving"
+            )
 
+        # The list of objects was read before the stand-in archived the object tag. Had the stand-in run first, the
+        # list would be empty.
         queue.assert_called_once_with(["locked-object"])

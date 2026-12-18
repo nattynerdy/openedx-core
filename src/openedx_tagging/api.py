@@ -883,6 +883,25 @@ def _delete_taxonomy_unless_locked(taxonomy_id: int) -> bool:
     return True
 
 
+def _copied_tags_source_dropped(
+    copied_tags: QuerySet[ObjectTag], source_object_tags: list[ObjectTag]
+) -> QuerySet[ObjectTag]:
+    """
+    Return the ``copied_tags`` that match none of the ``source_object_tags``.
+
+    A copied tag matches a source tag the same way the update_or_create() in copy_tags() looks it up: by tag id
+    for closed tags, and by value for free-text ones. The database does the matching, so that value comparisons
+    follow the column's collation, as that lookup does.
+    """
+    matches_a_source_tag = Q()
+    for source_object_tag in source_object_tags:
+        if source_object_tag.tag_id:
+            matches_a_source_tag |= Q(taxonomy_id=source_object_tag.taxonomy_id, tag_id=source_object_tag.tag_id)
+        else:
+            matches_a_source_tag |= Q(taxonomy_id=source_object_tag.taxonomy_id, _value=source_object_tag.value)
+    return copied_tags.exclude(matches_a_source_tag) if source_object_tags else copied_tags
+
+
 def copy_tags(source_object_id: str, dest_object_id: str):
     """
     Copy all tags from one object to another.
@@ -897,30 +916,13 @@ def copy_tags(source_object_id: str, dest_object_id: str):
 
     Copied tags in a disabled taxonomy are left as they are, because the source hides that taxonomy's tags.
     """
-    # A disabled taxonomy's tags are hidden from the source read below, which does not mean the source dropped them,
-    # so its copies are left as they are.
     copied_tags = ObjectTag.objects.filter(object_id=dest_object_id, is_copied=True).exclude(taxonomy__enabled=False)
 
     with transaction.atomic():
         source_object_tags = list(get_object_tags(source_object_id))
 
-        if source_object_tags:
-            # A destination tag matches a source tag the same way the update_or_create() below looks it up: by tag
-            # id for closed tags, and by value for free-text ones. The database does the matching, so that value
-            # comparisons follow the column's collation, as the lookups below do.
-            matches_a_source_tag = Q()
-            for source_object_tag in source_object_tags:
-                if source_object_tag.tag_id:
-                    matches_a_source_tag |= Q(
-                        taxonomy_id=source_object_tag.taxonomy_id, tag_id=source_object_tag.tag_id
-                    )
-                else:
-                    matches_a_source_tag |= Q(
-                        taxonomy_id=source_object_tag.taxonomy_id, _value=source_object_tag.value
-                    )
-            dropped_object_tag_ids = list(copied_tags.exclude(matches_a_source_tag).values_list("pk", flat=True))
-        else:
-            dropped_object_tag_ids = list(copied_tags.values_list("pk", flat=True))
+        dropped_copies = _copied_tags_source_dropped(copied_tags, source_object_tags)
+        dropped_object_tag_ids = list(dropped_copies.values_list("pk", flat=True))
         if dropped_object_tag_ids:
             # Through the queryset's delete(), which archives locked tags instead of deleting them.
             ObjectTag.objects.filter(pk__in=dropped_object_tag_ids).delete()
