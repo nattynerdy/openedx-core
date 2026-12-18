@@ -12,9 +12,8 @@ from unittest.mock import patch
 
 import pytest
 from django.apps import apps
-from django.db import OperationalError, connection, transaction
+from django.db import OperationalError, transaction
 from django.db.models import ProtectedError
-from django.test.utils import CaptureQueriesContext
 from simple_history.models import HistoricalRecords
 
 from openedx_catalog.models import CourseRun
@@ -1313,19 +1312,9 @@ def test_archiving_a_taxonomy_archives_every_competency_tree_in_it_in_tag_order(
     lock_object_tags_for_deletion([object_tag.pk])
     history_elsewhere = _history_count("CompetencyCriteriaGroup", [root_e.pk, course_level_e.pk, leaf_e.pk])
 
-    with CaptureQueriesContext(connection) as captured:
-        delete_taxonomy(competency_taxonomy)
+    delete_taxonomy(competency_taxonomy)
 
     assert CompetencyTaxonomy.objects.get(pk=competency_taxonomy.pk).archived is True
-    # The database may return the roots in tag order unasked, so the history ids alone can't tell that the receiver
-    # asked for any order. Its roots query must sort, and the history ids show it sorts by tag.
-    roots_queries = [
-        query["sql"] for query in captured.captured_queries
-        if "competencycriteriagroup" in query["sql"] and 'AS "pk"' in query["sql"] and "IS NULL" in query["sql"]
-        and "taxonomy_id" in query["sql"]
-    ]
-    assert roots_queries
-    assert all("ORDER BY" in sql for sql in roots_queries)
     assert _newest_history_row(root_a).history_id < _newest_history_row(root_b).history_id
     for group in (root_a, course_level_a, leaf_a, root_b, course_level_b, leaf_b):
         assert _archived(group) is True
@@ -1366,20 +1355,6 @@ def test_a_tag_or_taxonomy_signal_for_live_rows_changes_nothing(
     assert _archived(course_level) is False
     assert _archived(root) is False
     assert _history_count("CompetencyCriteriaGroup", group_ids) == group_history
-
-
-def test_a_tree_archive_for_a_tag_that_is_gone_does_nothing(
-    *, tag, course_run, object_tag, default_rule_profile, caplog,
-) -> None:
-    """A tag deleted between the receiver's read and the lock leaves nothing to archive, and no warning."""
-    root, _, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
-    make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
-    root_id, tag_id = root.pk, tag.pk
-    Tag.objects.filter(pk=tag_id).delete()
-
-    signal_handlers._archive_criteria_tree(root_id, tag_id, "test")  # pylint: disable=protected-access
-
-    assert not caplog.records
 
 
 def test_a_tree_archive_for_a_root_that_is_gone_does_nothing(

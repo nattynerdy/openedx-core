@@ -125,16 +125,14 @@ def _archive_criteria_tree(root_id: int, tag_id: int, trigger: str) -> None:
             # - A concurrent create of a criterion in the tree. Without the lock it could commit after this reads
             #   the subtree, leaving an unarchived criterion under archived groups. With it, the create either
             #   commits first and is archived here, or waits, finds the root archived and reactivates it. So for a
-            #   course with no course-level group, it still creates a live rule under the archived tag. Nothing
-            #   rejects that create yet; that is separate work.
+            #   course with no course-level group, it still creates a live rule under the archived tag.
             # Lock order: CBE writers lock the Tag before any other row. For tags_archived, the archive's UPDATE
             # already holds this Tag row's lock, so taking it again waits for nothing. For taxonomies_archived, the
             # archive already holds the Taxonomy row and takes the Tags after it, one per competency in tag_id
             # order. A create locks its Tag and then inserts an ObjectTag, whose foreign key needs the Taxonomy row,
             # so the two can deadlock: the database fails one side with an OperationalError (MySQL 1213) and no data
             # is corrupted. Either way, the ObjectTags are locked after the Tag, as CBE writers do.
-            if Tag.objects.select_for_update().filter(pk=tag_id).first() is None:
-                return
+            Tag.objects.select_for_update().filter(pk=tag_id).first()
             # Re-read under the lock: a concurrent writer may have removed the root.
             root = groups.filter(pk=root_id).first()
             if root is None:

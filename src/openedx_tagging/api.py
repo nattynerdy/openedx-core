@@ -883,7 +883,7 @@ def _delete_taxonomy_unless_locked(taxonomy_id: int) -> bool:
     return True
 
 
-def _copied_tags_source_dropped(
+def _get_copied_object_tags_the_source_no_longer_has(
     copied_tags: QuerySet[ObjectTag], source_object_tags: list[ObjectTag]
 ) -> QuerySet[ObjectTag]:
     """
@@ -921,8 +921,10 @@ def copy_tags(source_object_id: str, dest_object_id: str):
     with transaction.atomic():
         source_object_tags = list(get_object_tags(source_object_id))
 
-        dropped_copies = _copied_tags_source_dropped(copied_tags, source_object_tags)
-        dropped_object_tag_ids = list(dropped_copies.values_list("pk", flat=True))
+        copied_object_tags_the_source_no_longer_has = _get_copied_object_tags_the_source_no_longer_has(
+            copied_tags, source_object_tags
+        )
+        dropped_object_tag_ids = list(copied_object_tags_the_source_no_longer_has.values_list("pk", flat=True))
         if dropped_object_tag_ids:
             # Through the queryset's delete(), which archives locked tags instead of deleting them.
             ObjectTag.objects.filter(pk__in=dropped_object_tag_ids).delete()
