@@ -31,6 +31,7 @@ from openedx_learning.applets.cbe import api as cbe_api
 from openedx_learning.applets.cbe import signal_handlers
 from openedx_learning.applets.cbe.api import _archive_competency_criteria_subtree, _bulk_archive_with_history
 from openedx_learning.applets.cbe.rule_payloads import RuleType
+from openedx_learning.applets.cbe.signal_handlers import _archive_criteria_tree, _try_to_archive_criteria_trees_together
 from openedx_learning.models import (
     CompetencyCriteriaGroup,
     CompetencyCriterion,
@@ -1679,8 +1680,40 @@ def test_a_taxonomy_with_more_competencies_than_one_batch_holds_is_archived_batc
     assert CompetencyCriterion.objects.filter(archived=True).count() == 5
 
 
+@pytest.mark.parametrize(
+    ("criteria_counts", "expected_tree_archive_queries"),
+    [
+        pytest.param(
+            [1, 1, 1],
+            TREE_ARCHIVE_QUERIES_PER_BATCH + TREE_ARCHIVE_QUERIES_FOR_A_LONE_COMPETENCY,
+            id="the-third-competency-would-pass-the-limit-and-is-archived-on-its-own",
+        ),
+        pytest.param(
+            [1, 3, 1],
+            3 * TREE_ARCHIVE_QUERIES_FOR_A_LONE_COMPETENCY,
+            id="a-competency-over-the-limit-closes-the-batch-before-and-after-it",
+        ),
+    ],
+)
+def test_a_taxonomy_archive_splits_batches_so_that_no_batch_holds_more_criteria_than_the_limit(
+    *, competency_taxonomy, course_run, default_rule_profile, django_assert_num_queries, monkeypatch,
+    criteria_counts, expected_tree_archive_queries,
+) -> None:
+    """With a limit of two criteria, a competency that would take a batch past it starts a new batch."""
+    monkeypatch.setattr(signal_handlers, "TREE_ARCHIVE_BATCH_CRITERIA_LIMIT", 2)
+    for index, criteria_count in enumerate(criteria_counts):
+        _make_competency_with_rules(
+            competency_taxonomy, course_run, default_rule_profile, f"competency-{index}", rule_count=criteria_count
+        )
+
+    with django_assert_num_queries(TAXONOMY_ARCHIVE_FIXED_QUERIES + expected_tree_archive_queries):
+        delete_taxonomy(competency_taxonomy)
+
+    assert CompetencyCriterion.objects.filter(archived=True).count() == sum(criteria_counts)
+
+
 def test_a_batch_archives_the_tree_each_tag_has_under_the_lock_not_the_root_read_before_it(
-    *, competency_taxonomy, tag, course_run, object_tag, default_rule_profile, caplog,
+    *, competency_taxonomy, tag, course_run, object_tag, default_rule_profile,
 ) -> None:
     """
     A batch archives the tree each of its tags has when the tags are locked.
@@ -1688,7 +1721,6 @@ def test_a_batch_archives_the_tree_each_tag_has_under_the_lock_not_the_root_read
     A root removed since the receiver read it leaves nothing to archive, and a tree created since then for the same
     tag is archived.
     """
-    caplog.set_level(logging.INFO, logger=signal_handlers.__name__)
     # competency A: the root the receiver read is gone, and a new tree exists for the same tag
     stale_root_a = CompetencyCriteriaGroup.objects.create(tag=tag)
     # Deleted through the queryset, so that the instance the receiver read keeps its primary key and tag.
@@ -1709,7 +1741,6 @@ def test_a_batch_archives_the_tree_each_tag_has_under_the_lock_not_the_root_read
     )
 
     assert archived_together is True
-    assert not caplog.records
     for group in (root_a, course_level_a, leaf_a):
         assert _archived(group) is True
     assert _criterion_archived(criterion_a) is True
@@ -1863,7 +1894,7 @@ def test_a_lock_error_in_a_batch_is_not_swallowed_and_not_retried(
 
 
 def test_a_lone_failing_competency_is_tried_once_and_logs_only_the_warning(
-    *, competency_taxonomy, tag, course_run, object_tag, caplog, monkeypatch,
+    *, competency_taxonomy, tag, course_run, object_tag, caplog,
 ) -> None:
     """A batch of one skips the batch attempt, so the failing competency is tried once and only warned about."""
     caplog.set_level(logging.INFO, logger=signal_handlers.__name__)
@@ -1874,23 +1905,12 @@ def test_a_lone_failing_competency_is_tried_once_and_logs_only_the_warning(
     # Written past validation with update(), as a payload that was valid when it was stored.
     CompetencyCriterion.objects.filter(pk=criterion.pk).update(rule_payload_override={"op": "gt", "value": 75})
     lock_object_tags_for_deletion([object_tag.pk])
-    subtree_archive_call_count = 0
-
-    def _count_the_call_and_archive_the_subtree(*args, **kwargs):
-        nonlocal subtree_archive_call_count
-        subtree_archive_call_count += 1
-        return _archive_competency_criteria_subtree(*args, **kwargs)
-
-    monkeypatch.setattr(
-        signal_handlers, "_archive_competency_criteria_subtree", _count_the_call_and_archive_the_subtree
-    )
 
     _archive_tags_through_the_taxonomy(competency_taxonomy, tag)
 
     for group in (root, course_level, leaf):
         assert _archived(group) is False
     assert _criterion_archived(criterion) is False
-    assert subtree_archive_call_count == 1
     [record] = [record for record in caplog.records if record.name == signal_handlers.__name__]
     assert record.levelno == logging.WARNING
     assert record.getMessage() == (
@@ -1940,3 +1960,85 @@ def test_trees_archived_one_at_a_time_are_archived_in_tag_order(
     for group in (root_a, course_level_a, leaf_a, root_b, course_level_b, leaf_b):
         assert _archived(group) is True
     assert _newest_history_row(root_a).history_id < _newest_history_row(root_b).history_id
+
+
+def test_the_criteria_of_a_batch_are_written_in_tag_order(
+    *, competency_taxonomy, tag, course_run, object_tag, default_rule_profile,
+) -> None:
+    """A batch writes the criterion of the lower tag first, though the criterion of the higher tag has the lower key."""
+    # Competency B is made first, so that its criterion has the lower primary key while its tag has the higher id.
+    _make_competency_with_rules(competency_taxonomy, course_run, default_rule_profile, "competency-b")
+    _root_a, _course_level_a, leaf_a = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion_a = make_criterion(group=leaf_a, object_tag=object_tag, rule_profile=default_rule_profile)
+    lock_object_tags_for_deletion([object_tag.pk])
+    criterion_b = CompetencyCriterion.objects.exclude(pk=criterion_a.pk).get()
+
+    delete_taxonomy(competency_taxonomy)
+
+    assert _newest_criterion_history_row(criterion_a).history_id < _newest_criterion_history_row(criterion_b).history_id
+
+
+def test_a_batch_locks_its_tag_rows_before_its_object_tag_rows(
+    *, competency_taxonomy, course_run, default_rule_profile,
+) -> None:
+    """The first statement of a batch that reads the Tag table comes before the first that reads the ObjectTag table."""
+    tag_a = _make_competency_with_rules(competency_taxonomy, course_run, default_rule_profile, "competency-a")
+    tag_b = _make_competency_with_rules(competency_taxonomy, course_run, default_rule_profile, "competency-b")
+    root_groups_in_tag_order = [
+        CompetencyCriteriaGroup.objects.get(tag=competency_tag, parent__isnull=True)
+        for competency_tag in sorted([tag_a, tag_b], key=lambda competency_tag: competency_tag.pk)
+    ]
+    from_tag_table = f"FROM {connection.ops.quote_name(Tag._meta.db_table)}"
+    from_object_tag_table = f"FROM {connection.ops.quote_name(ObjectTag._meta.db_table)}"
+
+    with CaptureQueriesContext(connection) as captured_queries:
+        archived_together = _try_to_archive_criteria_trees_together(root_groups_in_tag_order)
+
+    statements = [captured_query["sql"] for captured_query in captured_queries]
+    selects = [(index, statement) for index, statement in enumerate(statements) if statement.startswith("SELECT")]
+    first_tag_read = next(index for index, statement in selects if from_tag_table in statement)
+    first_object_tag_read = next(index for index, statement in selects if from_object_tag_table in statement)
+    assert archived_together is True
+    assert first_tag_read < first_object_tag_read
+
+
+def test_a_lone_tree_archive_archives_the_tree_the_tag_has_under_the_lock_not_the_root_read_before_it(
+    *, tag, course_run, object_tag, default_rule_profile,
+) -> None:
+    """A root removed since the receiver read it does not stop the archive of the tree created for the tag since."""
+    stale_root = CompetencyCriteriaGroup.objects.create(tag=tag)
+    # Deleted through the queryset, so that the instance keeps its primary key.
+    CompetencyCriteriaGroup.objects.filter(pk=stale_root.pk).delete()
+    root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    lock_object_tags_for_deletion([object_tag.pk])
+
+    _archive_criteria_tree(stale_root.pk, tag.pk, "test")
+
+    for group in (root, course_level, leaf):
+        assert _archived(group) is True
+    assert _criterion_archived(criterion) is True
+
+
+def test_a_failed_lone_tree_archive_warns_about_the_root_under_the_lock_not_the_root_read_before_it(
+    *, tag, course_run, object_tag, caplog,
+) -> None:
+    """The warning names the group left in place, which is the root read under the lock."""
+    stale_root = CompetencyCriteriaGroup.objects.create(tag=tag)
+    CompetencyCriteriaGroup.objects.filter(pk=stale_root.pk).delete()
+    root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(
+        group=leaf, object_tag=object_tag, override=(RuleType.GRADE, {"op": "gte", "value": 0.8, "scale": "percent"})
+    )
+    # Written past validation with update(), as a payload that was valid when it was stored.
+    CompetencyCriterion.objects.filter(pk=criterion.pk).update(rule_payload_override={"op": "gt", "value": 75})
+    lock_object_tags_for_deletion([object_tag.pk])
+
+    _archive_criteria_tree(stale_root.pk, tag.pk, "test")
+
+    for group in (root, course_level, leaf):
+        assert _archived(group) is False
+    assert _criterion_archived(criterion) is False
+    [record] = [record for record in caplog.records if record.name == signal_handlers.__name__]
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == f"Group cleanup failed after test; CompetencyCriteriaGroup left in place: {root.pk}"

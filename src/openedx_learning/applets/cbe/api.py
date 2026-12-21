@@ -1508,12 +1508,14 @@ def _competency_criteria_trees_of_tags(tag_ids: Collection[int]) -> tuple[set[in
     The read selects groups by tag and does not follow ``parent``. That finds a competency's whole tree because
     every group of a tree has its root's tag: ``_create_leaf_group()`` is the only code that creates groups and
     gives all three levels one tag, and ``CompetencyCriteriaGroup.save()`` rejects a changed tag or parent. No
-    database constraint enforces this, so code that writes groups any other way must keep it true.
+    database constraint enforces this, so code that writes groups any other way must keep it true. The ``Tag`` row
+    lock that CBE writers take relies on the same rule: a writer locks the tag of the group it writes to, which
+    protects the whole tree only if every group in it has that tag.
 
     The criteria come in tag order and then primary key order, which is the order that archiving the same
     competencies one at a time writes them in.
 
-    Must run inside a transaction that already holds the Tag lock of every competency in ``tag_ids``, so no tree
+    Must run inside a transaction that already holds the Tag row lock of every competency in ``tag_ids``, so no tree
     change for those competencies can land between this read and the archive that follows it.
     """
     tree_group_ids = set(
@@ -1525,7 +1527,6 @@ def _competency_criteria_trees_of_tags(tag_ids: Collection[int]) -> tuple[set[in
     return tree_group_ids, criteria
 
 
-# How many rows one UPDATE, and one history INSERT, of a bulk archive may hold.
 _BULK_ARCHIVE_STATEMENT_ROW_LIMIT = 500
 
 
@@ -1582,7 +1583,7 @@ def _archive_competency_criteria_subtree(
     ``None`` when ``all_group_ids`` are the whole trees of one or more competencies, which have nothing above them
     to cascade into.
 
-    Must run inside a transaction that already holds the Tag lock of every competency whose groups are archived.
+    Must run inside a transaction that already holds the Tag row lock of every competency whose groups are archived.
 
     ``user`` is recorded in the history of every row written. It may be ``None``, for an archive that no user asked
     for.
@@ -1651,11 +1652,11 @@ def _archive_or_delete_unused_object_tags(object_tag_ids_of_removed_or_archived_
     Once the transaction commits, the objects of the ObjectTags this call archives or deletes are queued for
     CONTENT_OBJECT_ASSOCIATIONS_CHANGED, once each. ObjectTags that were already archived are not.
 
-    The caller must hold the competency's ``Tag`` row lock, because the reference check is check-then-act.
-    Without that lock, a create that reuses the same ObjectTag and commits between the check and the delete
-    would have its new criterion deleted by the cascade. The caller must also lock the ObjectTag rows before
-    it writes or deletes any criterion. A grade write and a tagging-layer delete, such as a Studio tag removal,
-    lock the ObjectTag before the criterion too, so neither can deadlock with the caller.
+    The caller must hold the ``Tag`` row lock of every competency whose criteria were removed or archived, because
+    the reference check is check-then-act. Without that lock, a create that reuses the same ObjectTag and commits
+    between the check and the delete would have its new criterion deleted by the cascade. The caller must also lock
+    the ObjectTag rows before it writes or deletes any criterion. A grade write and a tagging-layer delete, such as a
+    Studio tag removal, lock the ObjectTag before the criterion too, so neither can deadlock with the caller.
     """
     if not object_tag_ids_of_removed_or_archived_criteria:
         return

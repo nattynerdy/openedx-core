@@ -24,7 +24,7 @@ import logging
 from collections.abc import Callable
 
 from django.db import OperationalError, transaction
-from django.db.models import Model, QuerySet
+from django.db.models import Count, Model, QuerySet
 from django.db.models.signals import post_delete, pre_delete
 from django.dispatch import receiver
 
@@ -44,10 +44,17 @@ from .models import CompetencyCriteriaGroup, CompetencyCriterion
 log = logging.getLogger(__name__)
 
 # How many competencies' criteria trees one savepoint archives when a tag or taxonomy archive affects several.
-# A larger batch runs fewer queries, but it holds more Tag locks at once, loses more work when one competency in it
-# fails, and sends longer IN lists: those grow with the number of criteria in the batch, which has no limit. 100 was
-# measured with up to ten criteria for each competency and is not tuned beyond that.
+# A larger batch runs fewer queries, but it holds more Tag row locks at once and loses more work when one competency
+# in it fails. 100 was measured with up to ten criteria for each competency and is not tuned beyond that.
 TREE_ARCHIVE_BATCH_SIZE = 100
+
+# How many criteria the competencies of one batch may have between them. Several statements of a batch send one IN
+# list with an id for each criterion, group or ObjectTag in the batch, and a competency's number of criteria has no
+# limit (ADR 0002 Decision 2). So a batch is closed before a competency that would take it past this many criteria,
+# and a competency with more than that is archived on its own. A batch of 1,000 criteria is the largest that was
+# measured, and the limit is not tuned beyond that. The count is read before the locks are taken, so criteria
+# created after it can take a batch past the limit.
+TREE_ARCHIVE_BATCH_CRITERIA_LIMIT = 1000
 
 
 def _is_delete_of(origin: object, model: type[Model]) -> bool:
@@ -115,13 +122,17 @@ def _delete_or_archive_emptied_groups_upward_from(
 
 def _archive_criteria_tree(root_id: int, tag_id: int, trigger: str) -> None:
     """
-    Archive the whole criteria tree under the root group ``root_id`` of the competency ``tag_id``.
+    Archive the whole criteria tree of the competency ``tag_id``.
 
     Runs in its own savepoint under the competency's ``Tag`` row lock, so a failure undoes only this competency.
-    Does nothing if the tag or the root is already gone.
+    The root group is read by tag under the lock, so a tree created for the tag since the receiver's read is
+    archived, as it is in a batch. ``root_id`` is the root group the receiver read before the lock. It only names
+    the group in the failure log when the failure comes before the root is read.
+    Does nothing if the tag or its root group is gone by then.
     Any failure other than a database ``OperationalError`` is logged and swallowed.
     """
     groups = CompetencyCriteriaGroup.objects
+    root_id_left_in_place = root_id
     try:
         with transaction.atomic():
             # Two races, which no constraint can prevent, because a constraint can't compare a criterion with the
@@ -139,10 +150,13 @@ def _archive_criteria_tree(root_id: int, tag_id: int, trigger: str) -> None:
             # so the two can deadlock: the database fails one side with an OperationalError (MySQL 1213) and no data
             # is corrupted. Either way, the ObjectTags are locked after the Tag, as CBE writers do.
             Tag.objects.select_for_update().filter(pk=tag_id).first()
-            # Re-read under the lock: a concurrent writer may have removed the root.
-            root = groups.filter(pk=root_id).first()
+            # Read by tag under the lock, not by the id the receiver read: a competency with no root by now has
+            # nothing to archive, and a tree created for the tag since the receiver's read is archived, as it is in
+            # a batch. The unique constraint on scope_code allows at most one root group for a tag.
+            root = groups.filter(tag_id=tag_id, parent__isnull=True).first()
             if root is None:
                 return
+            root_id_left_in_place = root.pk
             tree_group_ids, criteria = _competency_criteria_trees_of_tags([root.tag_id])
             _archive_competency_criteria_subtree(root, tree_group_ids, criteria, None)
     except OperationalError:
@@ -155,7 +169,7 @@ def _archive_criteria_tree(root_id: int, tag_id: int, trigger: str) -> None:
         log.warning(
             "Group cleanup failed after %s; CompetencyCriteriaGroup left in place: %s",
             trigger,
-            root_id,
+            root_id_left_in_place,
             exc_info=True,
         )
 
@@ -179,11 +193,16 @@ def _try_to_archive_criteria_trees_together(
     tag_ids = [root_group.tag_id for root_group in root_groups_of_archived_competencies]
     try:
         with transaction.atomic():
-            # Takes the locks _archive_criteria_tree() takes, for the same reasons, for the whole batch: Tags
-            # first, then ObjectTags, both in primary key order. The trees are read between the two. For
-            # taxonomies_archived, a delete holding one of those ObjectTags therefore has longer to deadlock with a
-            # batch than with one competency. For tags_archived, the archive's UPDATE already holds every Tag lock,
-            # and a batch reaches the ObjectTags sooner than archiving the competencies one at a time does.
+            # The Tag row locks close two races for every competency in the batch, as _archive_criteria_tree() does for
+            # one: a concurrent archive of the same tree, which would write each row again and add duplicate history
+            # rows, and a concurrent create of a criterion in it, which could commit after the trees are read and leave
+            # a live criterion under archived groups. No constraint can prevent either, because a constraint can't
+            # compare a criterion with the state of the groups above it in other rows, or limit how often a row is
+            # archived. Lock order: Tags first, then ObjectTags, both in primary key order. The trees are read between
+            # the two. For taxonomies_archived, a delete holding one of those ObjectTags therefore has longer to
+            # deadlock with a batch than with one competency. For tags_archived, the archive's UPDATE already holds
+            # every Tag row lock, and a batch reaches the ObjectTags sooner than archiving the competencies one at a
+            # time does.
             list(Tag.objects.select_for_update().filter(pk__in=tag_ids).order_by("pk").values_list("pk", flat=True))
             # Read by tag under the locks, not from the roots given. A concurrent writer may have removed a root
             # since the receiver read it, or created a new tree for one of these tags, and that tree is archived too.
@@ -205,14 +224,46 @@ def _try_to_archive_criteria_trees_together(
     return True
 
 
-def _archive_criteria_trees(roots: QuerySet, trigger_for: Callable[[int, int], str]) -> None:
+def _split_into_batches(
+    root_groups_and_criteria_counts: list[tuple[CompetencyCriteriaGroup, int]],
+) -> list[list[CompetencyCriteriaGroup]]:
+    """
+    Split root groups into batches of competencies, keeping the order given.
+
+    Each item is a root group and the number of criteria in its competency's tree. A batch is closed when it holds
+    ``TREE_ARCHIVE_BATCH_SIZE`` competencies, or when it is not empty and adding the next competency would take
+    its criteria past ``TREE_ARCHIVE_BATCH_CRITERIA_LIMIT``. A competency with more criteria than that limit is
+    therefore the only one in its batch.
+    """
+    batches: list[list[CompetencyCriteriaGroup]] = []
+    batch: list[CompetencyCriteriaGroup] = []
+    criteria_count_of_batch = 0
+    for root_group, criteria_count in root_groups_and_criteria_counts:
+        batch_is_full = len(batch) >= TREE_ARCHIVE_BATCH_SIZE
+        competency_would_pass_criteria_limit = (
+            bool(batch) and criteria_count_of_batch + criteria_count > TREE_ARCHIVE_BATCH_CRITERIA_LIMIT
+        )
+        if batch_is_full or competency_would_pass_criteria_limit:
+            batches.append(batch)
+            batch = []
+            criteria_count_of_batch = 0
+        batch.append(root_group)
+        criteria_count_of_batch += criteria_count
+    if batch:
+        batches.append(batch)
+    return batches
+
+
+def _archive_criteria_trees(roots: QuerySet, trigger_for: Callable[[int, int | None], str]) -> None:
     """
     Archive the whole criteria tree of each competency whose root group is in ``roots``, in ``tag_id`` order.
 
-    The competencies are archived in batches of ``TREE_ARCHIVE_BATCH_SIZE``, each batch in one savepoint, under
-    the ``Tag`` row locks of its competencies. When a batch fails, each of its competencies is archived in its
-    own savepoint, so that a failure undoes only the competency that failed. A single competency is always
-    archived in its own savepoint. A database ``OperationalError`` is not swallowed in either case.
+    The competencies are archived in batches of at most ``TREE_ARCHIVE_BATCH_SIZE`` competencies and
+    ``TREE_ARCHIVE_BATCH_CRITERIA_LIMIT`` criteria; a competency with more criteria than that is a batch of its
+    own. Each batch is archived in one savepoint, under the ``Tag`` row locks of its competencies. When a batch
+    fails, each of its competencies is archived in its own savepoint, so that a failure undoes only the competency
+    that failed. A single competency is always archived in its own savepoint. A database ``OperationalError`` is
+    not swallowed in either case.
 
     Every live group and criterion is archived and none is deleted, including a group with no learner progress,
     so an administrator's tag removal never loses an authored rule. The ObjectTags that only the archived
@@ -224,9 +275,15 @@ def _archive_criteria_trees(roots: QuerySet, trigger_for: Callable[[int, int], s
 
     ``trigger_for`` maps a ``(tag_id, taxonomy_id)`` pair to the trigger text that goes in the failure log.
     """
-    root_groups_of_archived_competencies = list(roots.select_related("tag").order_by("tag_id"))
-    for batch_start in range(0, len(root_groups_of_archived_competencies), TREE_ARCHIVE_BATCH_SIZE):
-        batch = root_groups_of_archived_competencies[batch_start:batch_start + TREE_ARCHIVE_BATCH_SIZE]
+    # Counts every criterion of every group of the competency's tag, archived ones included, because the batch's
+    # IN lists hold the ObjectTags and the groups of archived criteria too.
+    annotated_roots = roots.select_related("tag").annotate(
+        criteria_count=Count("tag__competency_criteria_groups__criteria")
+    )
+    root_groups_and_criteria_counts = [
+        (root_group, root_group.criteria_count) for root_group in annotated_roots.order_by("tag_id")
+    ]
+    for batch in _split_into_batches(root_groups_and_criteria_counts):
         if len(batch) > 1 and _try_to_archive_criteria_trees_together(batch):
             continue
         for root_group in batch:
