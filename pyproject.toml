@@ -40,7 +40,9 @@ dependencies = [
     "rules<4.0",
     "tomlkit",
     "edx-organizations",
-    "django-simple-history",
+    # bulk_update_with_history() returns the number of rows it updated only from 3.4.0, and the CBE criteria
+    # archive checks that number.
+    "django-simple-history>=3.4.0",
 ]
 
 [project.urls]

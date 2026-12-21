@@ -3176,7 +3176,7 @@ def test_archiving_a_group_with_a_criterion_whose_stored_payload_went_invalid_is
     batch: tuple[CompetencyCriterion, CompetencyCriterion], now: datetime,
 ) -> None:
     """
-    The archive path saves each criterion, which re-validates its rule payload. A payload that stopped
+    The archive path re-validates each criterion's rule payload before writing anything. A payload that stopped
     being valid after it was stored, here written past validation with update(), makes the DELETE a 400,
     and nothing in the subtree is archived, including the criterion that holds the learner status.
     """

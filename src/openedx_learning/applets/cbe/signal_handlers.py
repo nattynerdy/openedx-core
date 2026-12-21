@@ -44,6 +44,9 @@ from .models import CompetencyCriteriaGroup, CompetencyCriterion
 log = logging.getLogger(__name__)
 
 # How many competencies' criteria trees one savepoint archives when a tag or taxonomy archive affects several.
+# A larger batch runs fewer queries, but it holds more Tag locks at once, loses more work when one competency in it
+# fails, and sends longer IN lists: those grow with the number of criteria in the batch, which has no limit. 100 was
+# measured with up to ten criteria for each competency and is not tuned beyond that.
 TREE_ARCHIVE_BATCH_SIZE = 100
 
 
@@ -164,28 +167,27 @@ def _try_to_archive_criteria_trees_together(
     Archive the whole criteria trees of several competencies in one savepoint, and return whether that worked.
 
     ``root_groups_of_archived_competencies`` holds the root group of each competency, in ``tag_id`` order. The
-    groups were read before any lock was taken, so only their ids are used. The trees are read and written
-    together, so the cost does not grow with the number of competencies. A root that is already gone is skipped.
+    groups were read before any lock was taken, so only their tag ids are used: under the locks, the trees are read
+    again by tag. A competency whose tree is gone by then has nothing to archive, and a tree created for one of the
+    tags since then is archived. The trees are read and written together, so the cost does not grow with the number
+    of competencies.
 
     Returns False when anything other than a database ``OperationalError`` fails. The savepoint has then undone
     every competency, and the caller archives them one at a time to find the one that fails.
     A database ``OperationalError`` is not swallowed: it fails the archive that triggered the receiver.
     """
-    root_ids = [root_group.pk for root_group in root_groups_of_archived_competencies]
     tag_ids = [root_group.tag_id for root_group in root_groups_of_archived_competencies]
     try:
         with transaction.atomic():
             # Takes the locks _archive_criteria_tree() takes, for the same reasons, for the whole batch: Tags
-            # first, then ObjectTags, both in primary key order. The trees are read between the two, so a delete
-            # holding one of those ObjectTags has longer to deadlock with a batch than with one competency.
+            # first, then ObjectTags, both in primary key order. The trees are read between the two. For
+            # taxonomies_archived, a delete holding one of those ObjectTags therefore has longer to deadlock with a
+            # batch than with one competency. For tags_archived, the archive's UPDATE already holds every Tag lock,
+            # and a batch reaches the ObjectTags sooner than archiving the competencies one at a time does.
             list(Tag.objects.select_for_update().filter(pk__in=tag_ids).order_by("pk").values_list("pk", flat=True))
-            # Re-read under the locks: a concurrent writer may have removed a root.
-            tag_ids_that_still_have_a_root = list(
-                CompetencyCriteriaGroup.objects.filter(pk__in=root_ids).values_list("tag_id", flat=True)
-            )
-            if not tag_ids_that_still_have_a_root:
-                return True
-            tree_group_ids, criteria = _competency_criteria_trees_of_tags(tag_ids_that_still_have_a_root)
+            # Read by tag under the locks, not from the roots given. A concurrent writer may have removed a root
+            # since the receiver read it, or created a new tree for one of these tags, and that tree is archived too.
+            tree_group_ids, criteria = _competency_criteria_trees_of_tags(tag_ids)
             _archive_competency_criteria_subtree(None, tree_group_ids, criteria, None)
     except OperationalError:
         # Any OperationalError, such as a deadlock or a lock wait timeout, can leave the surrounding transaction

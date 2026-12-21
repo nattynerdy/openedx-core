@@ -1503,8 +1503,15 @@ def _competency_criteria_trees_of_tags(tag_ids: Collection[int]) -> tuple[set[in
     Return the ids of every group of the competencies ``tag_ids``, and the criteria of those groups in tag order.
 
     For one competency the result is the same as ``_competency_criteria_subtree()`` gives for its root group. It
-    is read in two queries, however many competencies there are and however deep their trees are. A competency
-    tag has at most one root group, so every group with that tag belongs to that root's tree.
+    is read in two queries, however many competencies there are and however deep their trees are.
+
+    The read selects groups by tag and does not follow ``parent``. That finds a competency's whole tree because
+    every group of a tree has its root's tag: ``_create_leaf_group()`` is the only code that creates groups and
+    gives all three levels one tag, and ``CompetencyCriteriaGroup.save()`` rejects a changed tag or parent. No
+    database constraint enforces this, so code that writes groups any other way must keep it true.
+
+    The criteria come in tag order and then primary key order, which is the order that archiving the same
+    competencies one at a time writes them in.
 
     Must run inside a transaction that already holds the Tag lock of every competency in ``tag_ids``, so no tree
     change for those competencies can land between this read and the archive that follows it.
@@ -1528,7 +1535,7 @@ def _bulk_archive_with_history(
     user: UserType | None,
 ) -> None:
     """
-    Archive ``instances_to_archive``, all of them ``model`` instances, in one UPDATE and one history INSERT.
+    Archive ``instances_to_archive``, all of them ``model`` instances, with a bulk UPDATE and a bulk history INSERT.
 
     Each instance is marked archived in memory as well as in the database, and gets the history row a ``save()``
     of it would have written, recording ``user``. ``user`` may be ``None``, for an archive that no user asked for.
@@ -1537,9 +1544,9 @@ def _bulk_archive_with_history(
     Every instance must be unarchived, so that none gets a second history row for the same archive. An instance
     passed more than once is archived once. Does nothing for an empty list.
 
-    Raises ``DatabaseError`` if the row of an instance no longer exists, as a ``save()`` of it would. The
-    history rows are already written by then, so the caller must be inside a transaction or savepoint that the
-    error undoes.
+    Raises ``DatabaseError`` if the row of an instance no longer exists, as ``save(update_fields=["archived"])``
+    of it would. The history rows are already written by then, so the caller must be inside a transaction or
+    savepoint that the error undoes.
     """
     if not instances_to_archive:
         return
@@ -1571,8 +1578,11 @@ def _archive_competency_criteria_subtree(
     """
     Archive the subtree's groups and criteria, archive or delete its unused ObjectTags, then cascade above it.
 
-    ``target_group`` is ``None`` when ``all_group_ids`` are the whole trees of one or more competencies, which
-    have nothing above them to cascade into. The caller then holds the Tag lock of each of those competencies.
+    ``target_group`` is the group at the top of the subtree, and the cascade starts at its parent. It may be
+    ``None`` when ``all_group_ids`` are the whole trees of one or more competencies, which have nothing above them
+    to cascade into.
+
+    Must run inside a transaction that already holds the Tag lock of every competency whose groups are archived.
 
     ``user`` is recorded in the history of every row written. It may be ``None``, for an archive that no user asked
     for.
@@ -1589,10 +1599,6 @@ def _archive_competency_criteria_subtree(
     list(
         ObjectTag.objects.select_for_update().filter(pk__in=object_tag_ids).order_by("pk").values_list("pk", flat=True)
     )
-    # The criteria are written without #674's per-criterion cascade: every group in the subtree is archived
-    # here, and the one upward walk below covers the target's ancestors. The ObjectTags of the criteria written are
-    # archived or deleted after the archive when no active criterion uses them, so an assignment nothing
-    # measures stops showing the tag.
     criteria_to_archive = [criterion for criterion in criteria if not criterion.archived]
     for criterion in criteria_to_archive:
         # The bulk write below skips CompetencyCriterion.save(), so each criterion is validated first, as save()
@@ -1601,13 +1607,18 @@ def _archive_competency_criteria_subtree(
         criterion.full_clean(
             exclude=["group", "object_tag", "rule_profile"], validate_unique=False, validate_constraints=False
         )
-    # In tag order, so that the history rows of several competencies are written in the order of their tags.
+    # In tag order, then primary key order: the order in which archiving the same competencies one at a time writes
+    # their history rows, so a batch leaves the history in the same order as its one-at-a-time fallback would.
     groups_to_archive = list(
         CompetencyCriteriaGroup.objects.filter(id__in=all_group_ids, archived=False).order_by("tag_id", "pk")
     )
     _bulk_archive_with_history(CompetencyCriteriaGroup, groups_to_archive, user)
     written_object_tag_ids = {criterion.object_tag_id for criterion in criteria_to_archive}
+    # The criteria are written without #674's per-criterion cascade: every group in the subtree is archived
+    # here, and the one upward walk below covers the target's ancestors.
     _bulk_archive_with_history(CompetencyCriterion, criteria_to_archive, user)
+    # These ObjectTags are archived or deleted when no active criterion uses them, so that an assignment nothing
+    # measures stops showing the tag.
     _archive_or_delete_unused_object_tags(written_object_tag_ids)
     if target_group is not None and target_group.parent is not None:
         _cascade_remove_from_group(target_group.parent, user)

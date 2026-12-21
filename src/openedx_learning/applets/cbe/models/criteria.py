@@ -54,6 +54,11 @@ class CompetencyCriteriaGroup(models.Model):
     ``QuerySet.update()``, ``loaddata``, raw SQL) can leave a root without a code or with a stale
     one, and the one-root-per-competency rule then goes unenforced for that root.
 
+    Every group of a tree has the ``tag`` of its root. No database constraint enforces that: the API creates all
+    the groups of a tree with one tag, and ``save()`` rejects a changed ``tag`` or ``parent``. Archiving a tag or
+    taxonomy reads a competency's tree by ``tag``, so a write that skips ``save()`` must keep each group's ``tag``
+    equal to its parent's.
+
     .. no_pii:
     """
 
