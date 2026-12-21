@@ -36,12 +36,15 @@ from .api import (
     _archive_competency_criteria_subtree,
     _archive_or_delete_unused_object_tags,
     _cascade_remove_from_group,
-    _competency_criteria_subtree,
+    _competency_criteria_trees_of_tags,
     _write_criterion_archived,
 )
 from .models import CompetencyCriteriaGroup, CompetencyCriterion
 
 log = logging.getLogger(__name__)
+
+# How many competencies' criteria trees one savepoint archives when a tag or taxonomy archive affects several.
+TREE_ARCHIVE_BATCH_SIZE = 100
 
 
 def _is_delete_of(origin: object, model: type[Model]) -> bool:
@@ -137,8 +140,8 @@ def _archive_criteria_tree(root_id: int, tag_id: int, trigger: str) -> None:
             root = groups.filter(pk=root_id).first()
             if root is None:
                 return
-            subtree_ids, criteria = _competency_criteria_subtree(root)
-            _archive_competency_criteria_subtree(root, subtree_ids, criteria, None)
+            tree_group_ids, criteria = _competency_criteria_trees_of_tags([root.tag_id])
+            _archive_competency_criteria_subtree(root, tree_group_ids, criteria, None)
     except OperationalError:
         # Any OperationalError, such as a deadlock or a lock wait timeout, can leave the surrounding transaction
         # unusable, so swallowing it would only move the error to the next statement.
@@ -154,23 +157,79 @@ def _archive_criteria_tree(root_id: int, tag_id: int, trigger: str) -> None:
         )
 
 
+def _try_to_archive_criteria_trees_together(
+    root_groups_of_archived_competencies: list[CompetencyCriteriaGroup],
+) -> bool:
+    """
+    Archive the whole criteria trees of several competencies in one savepoint, and return whether that worked.
+
+    ``root_groups_of_archived_competencies`` holds the root group of each competency, in ``tag_id`` order. The
+    groups were read before any lock was taken, so only their ids are used. The trees are read and written
+    together, so the cost does not grow with the number of competencies. A root that is already gone is skipped.
+
+    Returns False when anything other than a database ``OperationalError`` fails. The savepoint has then undone
+    every competency, and the caller archives them one at a time to find the one that fails.
+    A database ``OperationalError`` is not swallowed: it fails the archive that triggered the receiver.
+    """
+    root_ids = [root_group.pk for root_group in root_groups_of_archived_competencies]
+    tag_ids = [root_group.tag_id for root_group in root_groups_of_archived_competencies]
+    try:
+        with transaction.atomic():
+            # Takes the locks _archive_criteria_tree() takes, for the same reasons, for the whole batch: Tags
+            # first, then ObjectTags, both in primary key order. The trees are read between the two, so a delete
+            # holding one of those ObjectTags has longer to deadlock with a batch than with one competency.
+            list(Tag.objects.select_for_update().filter(pk__in=tag_ids).order_by("pk").values_list("pk", flat=True))
+            # Re-read under the locks: a concurrent writer may have removed a root.
+            tag_ids_that_still_have_a_root = list(
+                CompetencyCriteriaGroup.objects.filter(pk__in=root_ids).values_list("tag_id", flat=True)
+            )
+            if not tag_ids_that_still_have_a_root:
+                return True
+            tree_group_ids, criteria = _competency_criteria_trees_of_tags(tag_ids_that_still_have_a_root)
+            _archive_competency_criteria_subtree(None, tree_group_ids, criteria, None)
+    except OperationalError:
+        # Any OperationalError, such as a deadlock or a lock wait timeout, can leave the surrounding transaction
+        # unusable, so swallowing it would only move the error to the next statement.
+        raise
+    except Exception:  # pylint: disable=broad-exception-caught
+        # Not a warning: nothing is left undone yet. The caller archives each competency on its own, and the one
+        # that fails is logged then.
+        log.info(
+            "Archiving %s criteria trees together failed; archiving them one at a time",
+            len(root_groups_of_archived_competencies),
+            exc_info=True,
+        )
+        return False
+    return True
+
+
 def _archive_criteria_trees(roots: QuerySet, trigger_for: Callable[[int, int], str]) -> None:
     """
     Archive the whole criteria tree of each competency whose root group is in ``roots``, in ``tag_id`` order.
 
-    Each competency is handled in its own savepoint, under its ``Tag`` row lock. Every live group and criterion is
-    archived and none is deleted, including a group with no learner progress, so an administrator's tag removal
-    never loses an authored rule. The ObjectTags that only the archived criteria use are archived too, as ADR 0003
-    Decision 3 requires. They are locked against deletion first, so the delete that follows archives them. A group
-    or criterion that is already archived is not written again.
+    The competencies are archived in batches of ``TREE_ARCHIVE_BATCH_SIZE``, each batch in one savepoint, under
+    the ``Tag`` row locks of its competencies. When a batch fails, each of its competencies is archived in its
+    own savepoint, so that a failure undoes only the competency that failed. A single competency is always
+    archived in its own savepoint. A database ``OperationalError`` is not swallowed in either case.
+
+    Every live group and criterion is archived and none is deleted, including a group with no learner progress,
+    so an administrator's tag removal never loses an authored rule. The ObjectTags that only the archived
+    criteria use are archived too, as ADR 0003 Decision 3 requires. They are locked against deletion first, so
+    the delete that follows archives them. A group or criterion that is already archived is not written again.
 
     Archiving those ObjectTags sends ``object_tags_archived`` while this receiver is still running. The receiver of
     that signal finds no live criterion on them and does nothing.
 
     ``trigger_for`` maps a ``(tag_id, taxonomy_id)`` pair to the trigger text that goes in the failure log.
     """
-    for root_id, tag_id, taxonomy_id in roots.order_by("tag_id").values_list("pk", "tag_id", "tag__taxonomy_id"):
-        _archive_criteria_tree(root_id, tag_id, trigger_for(tag_id, taxonomy_id))
+    root_groups_of_archived_competencies = list(roots.select_related("tag").order_by("tag_id"))
+    for batch_start in range(0, len(root_groups_of_archived_competencies), TREE_ARCHIVE_BATCH_SIZE):
+        batch = root_groups_of_archived_competencies[batch_start:batch_start + TREE_ARCHIVE_BATCH_SIZE]
+        if len(batch) > 1 and _try_to_archive_criteria_trees_together(batch):
+            continue
+        for root_group in batch:
+            trigger = trigger_for(root_group.tag_id, root_group.tag.taxonomy_id)
+            _archive_criteria_tree(root_group.pk, root_group.tag_id, trigger)
 
 
 @receiver(tags_archived, sender=Tag)

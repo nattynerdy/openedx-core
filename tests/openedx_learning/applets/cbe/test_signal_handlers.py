@@ -4,16 +4,19 @@ archiving of their ObjectTags, tags, and taxonomies.
 """
 import json
 import logging
+import re
 from collections.abc import Callable
 from decimal import Decimal
+from functools import partial
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from django.apps import apps
-from django.db import OperationalError, transaction
+from django.db import DatabaseError, OperationalError, connection, transaction
 from django.db.models import ProtectedError
+from django.test.utils import CaptureQueriesContext
 from simple_history.models import HistoricalRecords
 
 from openedx_catalog.models import CourseRun
@@ -24,8 +27,10 @@ from openedx_learning.api import (
     record_graded_object_statuses,
     roll_up_competency_statuses,
 )
+from openedx_learning.applets.cbe import api as cbe_api
 from openedx_learning.applets.cbe import signal_handlers
-from openedx_learning.applets.cbe.api import _archive_competency_criteria_subtree
+from openedx_learning.applets.cbe.api import _archive_competency_criteria_subtree, _bulk_archive_with_history
+from openedx_learning.applets.cbe.rule_payloads import RuleType
 from openedx_learning.models import (
     CompetencyCriteriaGroup,
     CompetencyCriterion,
@@ -1469,3 +1474,361 @@ def test_archiving_a_tag_or_taxonomy_notifies_the_objects_of_locked_and_unlocked
 
     notified_object_ids = {object_id for chunk in queued_object_id_chunks(mock_delay) for object_id in chunk}
     assert notified_object_ids == {object_tag.object_id, OTHER_OBJECT_ID}
+
+
+def _make_competency_with_rules(
+    taxonomy: CompetencyTaxonomy,
+    course_run: CourseRun,
+    rule_profile,
+    value: str,
+    *,
+    parent: Tag | None = None,
+    rule_count: int = 1,
+) -> Tag:
+    """Create a competency tag with root > course level > leaf and ``rule_count`` rules, each on a locked ObjectTag."""
+    competency_tag = Tag.objects.create(taxonomy=taxonomy, value=value, parent=parent)
+    _root, _course_level, leaf = _create_root_course_level_and_leaf_groups(competency_tag, course_run)
+    object_tag_ids = []
+    for index in range(rule_count):
+        object_tag = make_object_tag(
+            taxonomy, competency_tag, f"block-v1:Org1+Python100+Fall2026+problem+{value}-{index}"
+        )
+        make_criterion(group=leaf, object_tag=object_tag, rule_profile=rule_profile)
+        object_tag_ids.append(object_tag.pk)
+    lock_object_tags_for_deletion(object_tag_ids)
+    return competency_tag
+
+
+def _count_queries(action: Callable[[], None]) -> int:
+    """Return how many queries ``action`` runs."""
+    with CaptureQueriesContext(connection) as captured_queries:
+        action()
+    return len(captured_queries)
+
+
+def _archive_the_taxonomy(taxonomy: CompetencyTaxonomy, _tag: Tag) -> None:
+    """Archive the whole taxonomy."""
+    delete_taxonomy(taxonomy)
+
+
+def _archive_the_tag(taxonomy: CompetencyTaxonomy, tag: Tag) -> None:
+    """Archive one tag of the taxonomy."""
+    taxonomy.delete_tags([tag.value])
+
+
+@pytest.mark.parametrize("archive", [_archive_the_tag, _archive_the_taxonomy], ids=["tag", "taxonomy"])
+def test_the_tree_archive_query_count_does_not_grow_with_the_rules_in_the_tree(
+    *, course_run, default_rule_profile, archive,
+) -> None:
+    """Archiving a competency with 1, 5 or 10 rules in its leaf group runs the same number of queries."""
+    query_count_by_rule_count = {}
+    for rule_count in (1, 5, 10):
+        taxonomy = CompetencyTaxonomy.objects.create(name=f"Rules {rule_count}", export_id=f"rules-{rule_count}")
+        competency_tag = _make_competency_with_rules(
+            taxonomy, course_run, default_rule_profile, f"competency-{rule_count}", rule_count=rule_count
+        )
+        query_count_by_rule_count[rule_count] = _count_queries(partial(archive, taxonomy, competency_tag))
+
+    assert query_count_by_rule_count[1] == query_count_by_rule_count[5] == query_count_by_rule_count[10]
+
+
+def test_the_tree_archive_query_count_does_not_grow_with_the_groups_in_the_tree(
+    *, course_run, default_rule_profile,
+) -> None:
+    """Two rules cost the same whether they share one leaf group or sit under two course runs' groups."""
+    # one course: root > Fall course level > leaf (2 rules), 3 groups
+    one_course_taxonomy = CompetencyTaxonomy.objects.create(name="One course", export_id="one-course")
+    _make_competency_with_rules(one_course_taxonomy, course_run, default_rule_profile, "one-course", rule_count=2)
+    # two courses: root > [Fall course level > leaf (rule), Spring course level > spring_leaf (rule)], 5 groups
+    two_course_taxonomy = CompetencyTaxonomy.objects.create(name="Two courses", export_id="two-courses")
+    two_course_tag = _make_competency_with_rules(two_course_taxonomy, course_run, default_rule_profile, "two-courses")
+    root = CompetencyCriteriaGroup.objects.get(tag=two_course_tag, parent__isnull=True)
+    spring_level = CompetencyCriteriaGroup.objects.create(
+        tag=two_course_tag, parent=root, course=_second_run(course_run)
+    )
+    spring_leaf = CompetencyCriteriaGroup.objects.create(tag=two_course_tag, parent=spring_level)
+    spring_object_tag = make_object_tag(two_course_taxonomy, two_course_tag, SPRING_OBJECT_ID)
+    make_criterion(group=spring_leaf, object_tag=spring_object_tag, rule_profile=default_rule_profile)
+    lock_object_tags_for_deletion([spring_object_tag.pk])
+
+    query_count_with_three_groups = _count_queries(lambda: delete_taxonomy(one_course_taxonomy))
+    query_count_with_five_groups = _count_queries(lambda: delete_taxonomy(two_course_taxonomy))
+
+    assert CompetencyCriteriaGroup.objects.filter(tag=two_course_tag, archived=True).count() == 5
+    assert query_count_with_three_groups == query_count_with_five_groups
+
+
+def test_a_tree_archive_of_a_root_with_nothing_under_it_archives_the_root(
+    *, competency_taxonomy, tag, object_tag,
+) -> None:
+    """A root group with no rules and no child groups is archived, with one history row for it."""
+    root = CompetencyCriteriaGroup.objects.create(tag=tag)
+    lock_object_tags_for_deletion([object_tag.pk])
+    root_history = _history_count("CompetencyCriteriaGroup", [root.pk])
+
+    _archive_tags_through_the_taxonomy(competency_taxonomy, tag)
+
+    assert _archived(root) is True
+    assert _history_count("CompetencyCriteriaGroup", [root.pk]) == root_history + 1
+
+
+def test_a_tree_archive_inside_a_request_names_the_requests_user_in_every_history_row(
+    *, user, competency_taxonomy, tag, course_run, object_tag, default_rule_profile,
+) -> None:
+    """With a request in django-simple-history's context, every row the tree archive writes names its user."""
+    # root > Fall course level > leaf (rule on block p1)
+    root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    lock_object_tags_for_deletion([object_tag.pk])
+    HistoricalRecords.context.request = SimpleNamespace(user=user)
+    try:
+        _archive_tags_through_the_taxonomy(competency_taxonomy, tag)
+    finally:
+        del HistoricalRecords.context.request
+
+    newest_rows = [_newest_history_row(group) for group in (root, course_level, leaf)]
+    newest_rows.append(_newest_criterion_history_row(criterion))
+    for newest_row in newest_rows:
+        assert newest_row.history_type == "~"
+        assert newest_row.archived is True
+        assert newest_row.history_user == user
+
+
+def test_a_group_archive_through_the_api_names_its_user_in_every_history_row(
+    *, user, staff_user, now, tag, course_run, object_tag, default_rule_profile,
+) -> None:
+    """Archiving a group that has learner progress records the given user on each group and rule it archives."""
+    # root > Fall course level > leaf (rule on block p1, with learner progress)
+    _root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    _record_learner_status(user, now, criterion)
+
+    delete_or_archive_competency_criteria_group(course_level.pk, staff_user)
+
+    newest_rows = [_newest_history_row(group) for group in (course_level, leaf)]
+    newest_rows.append(_newest_criterion_history_row(criterion))
+    for newest_row in newest_rows:
+        assert newest_row.history_type == "~"
+        assert newest_row.archived is True
+        assert newest_row.history_user == staff_user
+
+
+# The query counts below are pinned so that a change which makes a tag or taxonomy archive more expensive fails
+# here. Lower them when the archive gets cheaper. Before #1002 each competency cost 33 queries, plus 5 for each
+# rule after its first. Now each batch of competencies costs TREE_ARCHIVE_QUERIES_PER_BATCH, however many
+# competencies, groups and rules it holds.
+TREE_ARCHIVE_QUERIES_PER_BATCH = 21
+TAXONOMY_ARCHIVE_FIXED_QUERIES = 6
+TAG_WITH_SUB_TAGS_ARCHIVE_FIXED_QUERIES = 10
+
+
+@pytest.mark.parametrize("competency_count", [1, 2, 3])
+def test_a_taxonomy_archive_runs_a_pinned_number_of_queries_however_many_competencies_it_has(
+    *, competency_taxonomy, course_run, default_rule_profile, django_assert_num_queries, competency_count,
+) -> None:
+    """Archiving a taxonomy whose competencies fit in one batch costs the same for one competency as for three."""
+    for index in range(competency_count):
+        _make_competency_with_rules(competency_taxonomy, course_run, default_rule_profile, f"competency-{index}")
+
+    with django_assert_num_queries(TAXONOMY_ARCHIVE_FIXED_QUERIES + TREE_ARCHIVE_QUERIES_PER_BATCH):
+        delete_taxonomy(competency_taxonomy)
+
+    assert CompetencyCriterion.objects.filter(archived=True).count() == competency_count
+
+
+@pytest.mark.parametrize("sub_tag_count", [1, 2])
+def test_a_tag_archive_with_sub_tags_runs_a_pinned_number_of_queries_however_many_sub_tags_it_has(
+    *, competency_taxonomy, course_run, default_rule_profile, django_assert_num_queries, sub_tag_count,
+) -> None:
+    """Archiving a tag with its sub-tags costs the same for one sub-tag as for two."""
+    # The parent and each of its sub-tags are competencies with rules, so there are sub_tag_count + 1 trees.
+    parent = _make_competency_with_rules(competency_taxonomy, course_run, default_rule_profile, "parent")
+    for index in range(sub_tag_count):
+        _make_competency_with_rules(
+            competency_taxonomy, course_run, default_rule_profile, f"sub-tag-{index}", parent=parent
+        )
+
+    with django_assert_num_queries(TAG_WITH_SUB_TAGS_ARCHIVE_FIXED_QUERIES + TREE_ARCHIVE_QUERIES_PER_BATCH):
+        competency_taxonomy.delete_tags([parent.value], with_subtags=True)
+
+    assert CompetencyCriterion.objects.filter(archived=True).count() == sub_tag_count + 1
+
+
+def test_a_taxonomy_with_more_competencies_than_one_batch_holds_is_archived_batch_by_batch(
+    *, competency_taxonomy, course_run, default_rule_profile, django_assert_num_queries, monkeypatch,
+) -> None:
+    """Five competencies with a batch size of two are all archived, in three batches."""
+    monkeypatch.setattr(signal_handlers, "TREE_ARCHIVE_BATCH_SIZE", 2)
+    for index in range(5):
+        _make_competency_with_rules(competency_taxonomy, course_run, default_rule_profile, f"competency-{index}")
+
+    with django_assert_num_queries(TAXONOMY_ARCHIVE_FIXED_QUERIES + TREE_ARCHIVE_QUERIES_PER_BATCH * 3):
+        delete_taxonomy(competency_taxonomy)
+
+    assert CompetencyCriteriaGroup.objects.filter(archived=True).count() == 15
+    assert CompetencyCriterion.objects.filter(archived=True).count() == 5
+
+
+def test_a_batch_that_holds_a_root_that_is_gone_archives_the_other_trees(
+    *, competency_taxonomy, tag, course_run, default_rule_profile, caplog,
+) -> None:
+    """A root group removed between the receiver's read and the lock is skipped; the batch's other tree archives."""
+    gone_root = CompetencyCriteriaGroup.objects.create(tag=tag)
+    # Deleted through the queryset, so that the instance the receiver read keeps its primary key.
+    CompetencyCriteriaGroup.objects.filter(pk=gone_root.pk).delete()
+    tag_b = _make_competency_with_rules(competency_taxonomy, course_run, default_rule_profile, "competency-b")
+    root_b = CompetencyCriteriaGroup.objects.get(tag=tag_b, parent__isnull=True)
+
+    archived_together = signal_handlers._try_to_archive_criteria_trees_together(  # pylint: disable=protected-access
+        [gone_root, root_b]
+    )
+
+    assert archived_together is True
+    assert not caplog.records
+    assert CompetencyCriteriaGroup.objects.filter(tag=tag_b, archived=True).count() == 3
+    assert CompetencyCriterion.objects.filter(group__tag=tag_b, archived=True).count() == 1
+
+
+def test_a_rule_whose_stored_payload_went_invalid_leaves_its_whole_competency_unarchived(
+    *, competency_taxonomy, tag, course_run, object_tag, default_rule_profile, caplog,
+) -> None:
+    """A rule that no longer validates undoes its own competency's archive; the other competency still archives."""
+    caplog.set_level(logging.INFO, logger=signal_handlers.__name__)
+    # competency A: root_a > Fall course level > leaf_a (rule with a payload that stopped being valid)
+    # competency B: root_b > Fall course level > leaf_b (rule)
+    root_a, course_level_a, leaf_a = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion_a = make_criterion(
+        group=leaf_a, object_tag=object_tag, override=(RuleType.GRADE, {"op": "gte", "value": 0.8, "scale": "percent"})
+    )
+    # Written past validation with update(), as a payload that was valid when it was stored.
+    CompetencyCriterion.objects.filter(pk=criterion_a.pk).update(rule_payload_override={"op": "gt", "value": 75})
+    tag_b = _make_competency_with_rules(competency_taxonomy, course_run, default_rule_profile, "competency-b")
+    lock_object_tags_for_deletion([object_tag.pk])
+    history_a = _history_count("CompetencyCriteriaGroup", [root_a.pk, course_level_a.pk, leaf_a.pk])
+
+    _archive_tags_through_the_taxonomy(competency_taxonomy, tag, tag_b)
+
+    assert _archived(root_a) is False
+    assert _archived(course_level_a) is False
+    assert _archived(leaf_a) is False
+    assert _criterion_archived(criterion_a) is False
+    assert _history_count("CompetencyCriteriaGroup", [root_a.pk, course_level_a.pk, leaf_a.pk]) == history_a
+    assert CompetencyCriteriaGroup.objects.filter(tag=tag_b, archived=True).count() == 3
+    assert CompetencyCriterion.objects.filter(group__tag=tag_b, archived=True).count() == 1
+    [warning] = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert warning.getMessage() == (
+        f"Group cleanup failed after Tag {tag.pk} archived; CompetencyCriteriaGroup left in place: {root_a.pk}"
+    )
+    [batch_failure] = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.INFO and record.name == signal_handlers.__name__
+    ]
+    assert batch_failure.getMessage() == "Archiving 2 criteria trees together failed; archiving them one at a time"
+
+
+def test_a_bulk_archive_of_a_row_that_is_gone_fails_and_leaves_no_history_row(
+    *, tag, course_run, object_tag, default_rule_profile,
+) -> None:
+    """A row deleted after it was read makes the bulk archive fail, as a save() of it would, with no history row."""
+    _root, _course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    CompetencyCriterion.objects.filter(pk=criterion.pk).delete()
+    history_after_the_delete = _history_count("CompetencyCriterion", [criterion.pk])
+
+    expected_message = f"Archived 0 of 1 CompetencyCriterion rows; ids not found afterwards: [{criterion.pk}]"
+    with pytest.raises(DatabaseError, match=re.escape(expected_message)):
+        with transaction.atomic():
+            _bulk_archive_with_history(CompetencyCriterion, [criterion], None)
+
+    assert _history_count("CompetencyCriterion", [criterion.pk]) == history_after_the_delete
+
+
+def test_a_bulk_archive_given_the_same_instance_twice_archives_it_once(
+    *, tag, course_run, object_tag, default_rule_profile,
+) -> None:
+    """An instance passed twice is archived once, with one history row."""
+    _root, _course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    criterion_history = _history_count("CompetencyCriterion", [criterion.pk])
+
+    _bulk_archive_with_history(CompetencyCriterion, [criterion, criterion], None)
+
+    assert criterion.archived is True
+    assert _criterion_archived(criterion) is True
+    assert _history_count("CompetencyCriterion", [criterion.pk]) == criterion_history + 1
+
+
+def test_a_batch_that_fails_after_writing_its_groups_leaves_the_failing_competency_as_it_was(
+    *, competency_taxonomy, course_run, default_rule_profile, caplog, monkeypatch,
+) -> None:
+    """
+    The batch's savepoint undoes the groups it wrote before one competency's rules failed.
+
+    That competency is left as it was, with no history row. The other two are archived, each row written once.
+    """
+    caplog.set_level(logging.INFO, logger=signal_handlers.__name__)
+    failing_tag, *other_tags = [
+        _make_competency_with_rules(competency_taxonomy, course_run, default_rule_profile, f"competency-{index}")
+        for index in range(3)
+    ]
+    failing_root = CompetencyCriteriaGroup.objects.get(tag=failing_tag, parent__isnull=True)
+    failing_group_ids = list(CompetencyCriteriaGroup.objects.filter(tag=failing_tag).values_list("pk", flat=True))
+    failing_criterion = CompetencyCriterion.objects.get(group__tag=failing_tag)
+    other_group_ids = list(CompetencyCriteriaGroup.objects.filter(tag__in=other_tags).values_list("pk", flat=True))
+    other_criterion_ids = list(
+        CompetencyCriterion.objects.filter(group__tag__in=other_tags).values_list("pk", flat=True)
+    )
+    failing_group_history = _history_count("CompetencyCriteriaGroup", failing_group_ids)
+    failing_criterion_history = _history_count("CompetencyCriterion", [failing_criterion.pk])
+    other_group_history = _history_count("CompetencyCriteriaGroup", other_group_ids)
+    other_criterion_history = _history_count("CompetencyCriterion", other_criterion_ids)
+
+    def _fail_to_write_the_criterion_of_the_failing_competency(model, instances_to_archive, user):
+        # The groups are written before the criteria, so this fails after the batch has written its groups.
+        criterion_ids = {instance.pk for instance in instances_to_archive}
+        if model is CompetencyCriterion and failing_criterion.pk in criterion_ids:
+            raise RuntimeError("boom")
+        return _bulk_archive_with_history(model, instances_to_archive, user)
+
+    monkeypatch.setattr(cbe_api, "_bulk_archive_with_history", _fail_to_write_the_criterion_of_the_failing_competency)
+
+    delete_taxonomy(competency_taxonomy)
+
+    assert not CompetencyCriteriaGroup.objects.filter(pk__in=failing_group_ids, archived=True).exists()
+    assert _criterion_archived(failing_criterion) is False
+    assert _history_count("CompetencyCriteriaGroup", failing_group_ids) == failing_group_history
+    assert _history_count("CompetencyCriterion", [failing_criterion.pk]) == failing_criterion_history
+    assert CompetencyCriteriaGroup.objects.filter(pk__in=other_group_ids, archived=True).count() == 6
+    assert CompetencyCriterion.objects.filter(pk__in=other_criterion_ids, archived=True).count() == 2
+    assert _history_count("CompetencyCriteriaGroup", other_group_ids) == other_group_history + 6
+    assert _history_count("CompetencyCriterion", other_criterion_ids) == other_criterion_history + 2
+    records = [record for record in caplog.records if record.name == signal_handlers.__name__]
+    assert [record.levelno for record in records] == [logging.INFO, logging.WARNING]
+    assert records[1].getMessage() == (
+        f"Group cleanup failed after Taxonomy {competency_taxonomy.pk} archived; "
+        f"CompetencyCriteriaGroup left in place: {failing_root.pk}"
+    )
+
+
+def test_a_lock_error_in_a_batch_is_not_swallowed_and_not_retried(
+    *, competency_taxonomy, course_run, default_rule_profile, monkeypatch,
+) -> None:
+    """A database OperationalError in a batch propagates at once; the competencies are not archived one at a time."""
+    for index in range(2):
+        _make_competency_with_rules(competency_taxonomy, course_run, default_rule_profile, f"competency-{index}")
+    call_count = 0
+
+    def _deadlock(*_args, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise OperationalError("Deadlock found")
+
+    monkeypatch.setattr(signal_handlers, "_archive_competency_criteria_subtree", _deadlock)
+
+    with pytest.raises(OperationalError):
+        delete_taxonomy(competency_taxonomy)
+
+    assert call_count == 1
+    assert CompetencyTaxonomy.objects.get(pk=competency_taxonomy.pk).archived is False
+    assert not CompetencyCriteriaGroup.objects.filter(archived=True).exists()

@@ -4,19 +4,20 @@ Public API for Competency-Based Education (CBE).
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, cast
 
 from django.core.exceptions import NON_FIELD_ERRORS, PermissionDenied, ValidationError
-from django.db import IntegrityError, connection, transaction
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.db.models import F, Q, QuerySet
 from django.db.transaction import TransactionManagementError
 from django.utils.translation import gettext_lazy as _
 from opaque_keys import InvalidKeyError
 from opaque_keys.edx.keys import CourseKey, UsageKey
+from simple_history.utils import bulk_update_with_history
 
 from openedx_catalog.api import get_course_run
 from openedx_catalog.models_api import CourseRun
@@ -1497,14 +1498,81 @@ def _competency_criteria_subtree(target: CompetencyCriteriaGroup) -> tuple[set[i
     return subtree_ids, criteria
 
 
+def _competency_criteria_trees_of_tags(tag_ids: Collection[int]) -> tuple[set[int], list[CompetencyCriterion]]:
+    """
+    Return the ids of every group of the competencies ``tag_ids``, and the criteria of those groups in tag order.
+
+    For one competency the result is the same as ``_competency_criteria_subtree()`` gives for its root group. It
+    is read in two queries, however many competencies there are and however deep their trees are. A competency
+    tag has at most one root group, so every group with that tag belongs to that root's tree.
+
+    Must run inside a transaction that already holds the Tag lock of every competency in ``tag_ids``, so no tree
+    change for those competencies can land between this read and the archive that follows it.
+    """
+    tree_group_ids = set(
+        CompetencyCriteriaGroup.objects.filter(tag_id__in=tag_ids).values_list("pk", flat=True)
+    )
+    criteria = list(
+        CompetencyCriterion.objects.filter(group__tag_id__in=tag_ids).order_by("group__tag_id", "pk")
+    )
+    return tree_group_ids, criteria
+
+
+# How many rows one UPDATE, and one history INSERT, of a bulk archive may hold.
+_BULK_ARCHIVE_STATEMENT_ROW_LIMIT = 500
+
+
+def _bulk_archive_with_history(
+    model: type[CompetencyCriteriaGroup] | type[CompetencyCriterion],
+    instances_to_archive: Sequence[CompetencyCriteriaGroup] | Sequence[CompetencyCriterion],
+    user: UserType | None,
+) -> None:
+    """
+    Archive ``instances_to_archive``, all of them ``model`` instances, in one UPDATE and one history INSERT.
+
+    Each instance is marked archived in memory as well as in the database, and gets the history row a ``save()``
+    of it would have written, recording ``user``. ``user`` may be ``None``, for an archive that no user asked for.
+    A list longer than ``_BULK_ARCHIVE_STATEMENT_ROW_LIMIT`` is split, so that no statement grows without bound.
+
+    Every instance must be unarchived, so that none gets a second history row for the same archive. An instance
+    passed more than once is archived once. Does nothing for an empty list.
+
+    Raises ``DatabaseError`` if the row of an instance no longer exists, as a ``save()`` of it would. The
+    history rows are already written by then, so the caller must be inside a transaction or savepoint that the
+    error undoes.
+    """
+    if not instances_to_archive:
+        return
+    instances_by_id = {instance.pk: instance for instance in instances_to_archive}
+    for instance in instances_to_archive:
+        instance.archived = True
+    updated_row_count = bulk_update_with_history(
+        list(instances_by_id.values()),
+        model,
+        ["archived"],
+        batch_size=_BULK_ARCHIVE_STATEMENT_ROW_LIMIT,
+        default_user=user,
+    )
+    if updated_row_count != len(instances_by_id):
+        existing_ids = set(model.objects.filter(pk__in=instances_by_id).values_list("pk", flat=True))
+        ids_not_found = sorted(instances_by_id.keys() - existing_ids)
+        raise DatabaseError(
+            f"Archived {updated_row_count} of {len(instances_by_id)} {model.__name__} rows; "
+            f"ids not found afterwards: {ids_not_found}"
+        )
+
+
 def _archive_competency_criteria_subtree(
-    target_group: CompetencyCriteriaGroup,
+    target_group: CompetencyCriteriaGroup | None,
     all_group_ids: set[int],
     criteria: list[CompetencyCriterion],
     user: UserType | None,
 ) -> None:
     """
     Archive the subtree's groups and criteria, archive or delete its unused ObjectTags, then cascade above it.
+
+    ``target_group`` is ``None`` when ``all_group_ids`` are the whole trees of one or more competencies, which
+    have nothing above them to cascade into. The caller then holds the Tag lock of each of those competencies.
 
     ``user`` is recorded in the history of every row written. It may be ``None``, for an archive that no user asked
     for.
@@ -1525,15 +1593,23 @@ def _archive_competency_criteria_subtree(
     # here, and the one upward walk below covers the target's ancestors. The ObjectTags of the criteria written are
     # archived or deleted after the archive when no active criterion uses them, so an assignment nothing
     # measures stops showing the tag.
-    for group in CompetencyCriteriaGroup.objects.filter(id__in=all_group_ids, archived=False):
-        _archive_group(group, user)
-    written_object_tag_ids: set[int] = set()
-    for criterion in criteria:
-        criterion_was_archived_now = _write_criterion_archived(criterion, user)
-        if criterion_was_archived_now:
-            written_object_tag_ids.add(criterion.object_tag_id)
+    criteria_to_archive = [criterion for criterion in criteria if not criterion.archived]
+    for criterion in criteria_to_archive:
+        # The bulk write below skips CompetencyCriterion.save(), so each criterion is validated first, as save()
+        # would. Its foreign keys are left out: checking that each referenced row exists costs a query per key,
+        # and the database's foreign key constraints already guarantee it.
+        criterion.full_clean(
+            exclude=["group", "object_tag", "rule_profile"], validate_unique=False, validate_constraints=False
+        )
+    # In tag order, so that the history rows of several competencies are written in the order of their tags.
+    groups_to_archive = list(
+        CompetencyCriteriaGroup.objects.filter(id__in=all_group_ids, archived=False).order_by("tag_id", "pk")
+    )
+    _bulk_archive_with_history(CompetencyCriteriaGroup, groups_to_archive, user)
+    written_object_tag_ids = {criterion.object_tag_id for criterion in criteria_to_archive}
+    _bulk_archive_with_history(CompetencyCriterion, criteria_to_archive, user)
     _archive_or_delete_unused_object_tags(written_object_tag_ids)
-    if target_group.parent is not None:
+    if target_group is not None and target_group.parent is not None:
         _cascade_remove_from_group(target_group.parent, user)
 
 
@@ -1635,9 +1711,9 @@ def delete_or_archive_competency_criteria_group(group_id: int, user: UserType) -
     reached an ancestor group during the cascade, and the original ``IntegrityError`` is re-raised
     with nothing changed. A caller may retry: the retry re-checks, then deletes or archives.
 
-    The archive path saves each criterion through ``CompetencyCriterion.save()``, which re-validates
-    the stored rule payload. One criterion with an invalid stored payload therefore fails the whole
-    call with ``ValidationError`` and nothing changes.
+    The archive path re-validates the stored rule payload of each criterion before it writes anything. One
+    criterion with an invalid stored payload therefore fails the whole call with ``ValidationError`` and
+    nothing changes.
 
     When a hard delete commits first, a learner's grade write for any criterion in the subtree fails
     inside the learner's grade transaction, as it does for a single criterion (see
