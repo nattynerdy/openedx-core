@@ -2097,7 +2097,7 @@ requires-dist = [
     { name = "attrs" },
     { name = "celery" },
     { name = "django" },
-    { name = "django-simple-history" },
+    { name = "django-simple-history", specifier = ">=3.4.0" },
     { name = "djangorestframework", specifier = "<4.0" },
     { name = "edx-drf-extensions" },
     { name = "edx-organizations" },
