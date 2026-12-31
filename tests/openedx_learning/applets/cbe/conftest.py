@@ -1,5 +1,5 @@
 """Shared fixtures for the CBE test modules: schema, deletion, tree-integration, status, and REST tests."""
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 
 import pytest
@@ -9,6 +9,8 @@ from organizations.models import Organization
 from rest_framework.test import APIClient
 
 from openedx_catalog.models import CatalogCourse, CourseRun
+from openedx_learning.api import set_learner_resolver
+from openedx_learning.applets.cbe.rest_api.learner_resolver import LearnerResolver
 from openedx_learning.models import (
     CompetencyCriteriaGroup,
     CompetencyMasteryStatus,
@@ -127,6 +129,13 @@ def _staff_client(staff_user) -> APIClient:
     client = APIClient()
     client.force_authenticate(user=staff_user)
     return client
+
+
+@pytest.fixture(name="register_resolver")
+def _register_resolver() -> Iterator[Callable[[LearnerResolver | None], None]]:
+    """Return `set_learner_resolver`, and restore the built-in resolver after the test."""
+    yield set_learner_resolver
+    set_learner_resolver(None)
 
 
 @pytest.fixture(name="run_when_tag_lock_is_taken")
