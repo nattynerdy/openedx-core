@@ -43,7 +43,7 @@ from openedx_learning.models import (
     RuleType,
     StudentCompetencyCriterionStatus,
 )
-from openedx_tagging.api import delete_object_tags
+from openedx_tagging.api import delete_object_tags, lock_object_tags_for_deletion
 from openedx_tagging.models import ObjectTag, Tag
 
 pytestmark = [
@@ -168,6 +168,13 @@ def pause_after_the_walk(monkeypatch: pytest.MonkeyPatch) -> PausePoint:
     """Pause the delete after the walk, when it builds its result, which is the last step inside its transaction."""
     pause = PausePoint()
     monkeypatch.setattr(cbe_api, "CriterionDeletionResult", pause.wrap(cbe_api.CriterionDeletionResult))
+    return pause
+
+
+def pause_before_the_criterion_is_created(monkeypatch: pytest.MonkeyPatch) -> PausePoint:
+    """Pause a rule create after it takes the Tag row lock and checks its group, before it writes the criterion."""
+    pause = PausePoint()
+    monkeypatch.setattr(cbe_api, "create_competency_criterion", pause.wrap(cbe_api.create_competency_criterion))
     return pause
 
 
@@ -406,6 +413,43 @@ def test_two_deletes_of_sibling_criteria_leave_no_empty_leaf(
     assert second_delete.result().archived is False
     assert not CompetencyCriterion.objects.filter(pk__in=[first.id, second.id]).exists()
     assert not CompetencyCriteriaGroup.objects.filter(pk__in=[leaf.id, course_level_group_id, root_id]).exists()
+
+
+@pytest.mark.parametrize("learner_progress", [True], ids=["archive"])
+def test_the_cleanup_of_an_archived_object_tag_waits_for_a_create_in_the_same_group(
+    leaf_and_criterion: tuple[CompetencyCriteriaGroup, CompetencyCriterion],
+    monkeypatch: pytest.MonkeyPatch,
+    sibling_object_id: str,
+    start: Callable[..., Worker],
+) -> None:
+    """
+    An ObjectTag archived while a rule is being created in its group leaves no live rule under an archived group.
+
+    The archive commits at once, and its cleanup waits for the create. Without the Tag lock the cleanup would not
+    see the new rule. It would archive the group and everything above it, and the create would then add a live rule
+    under them.
+    """
+    leaf, criterion = leaf_and_criterion
+    lock_object_tags_for_deletion([criterion.object_tag_id])
+    pause = pause_before_the_criterion_is_created(monkeypatch)
+    try:
+        create = start(
+            associate_competency_criterion, criterion.object_tag.tag_id, sibling_object_id, group_id=leaf.id,
+        )
+        pause.wait_until_reached()
+        archive = start(delete_object_tags, criterion.object_tag.object_id)
+        assert archive.is_blocked()
+        # Only the cleanup is waiting: the archive that triggered it has already committed.
+        assert ObjectTag.objects.get(pk=criterion.object_tag_id).archived is True
+        assert CompetencyCriterion.objects.get(pk=criterion.pk).archived is False
+    finally:
+        pause.release.set()
+
+    new_criterion = create.result()
+    archive.result()
+    assert CompetencyCriterion.objects.get(pk=criterion.pk).archived is True
+    assert CompetencyCriterion.objects.get(pk=new_criterion.pk).archived is False
+    assert not CompetencyCriteriaGroup.objects.filter(tag=leaf.tag, archived=True).exists()
 
 
 def test_two_tagging_deletes_in_sibling_leaves_leave_no_empty_group(

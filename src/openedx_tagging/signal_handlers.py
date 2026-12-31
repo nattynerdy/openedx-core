@@ -7,7 +7,8 @@ from django.db.models import QuerySet
 from django.db.models.signals import post_save, pre_delete
 from django.dispatch import receiver
 
-from openedx_tagging.models.base import ObjectTag, Tag, _tags_archived_signal
+from openedx_tagging.models.base import ObjectTag, Tag
+from openedx_tagging.signals import tags_archived
 from openedx_tagging.tasks import (
     emit_content_object_associations_changed_for_object_ids_task,
     emit_content_object_associations_changed_for_tag_task,
@@ -120,7 +121,7 @@ def tag_pre_delete(sender, **kwargs):  # pylint: disable=unused-argument
     )
 
 
-@receiver(_tags_archived_signal)
+@receiver(tags_archived, sender=Tag)
 def on_tags_archived(tag_ids: list[int], **_kwargs: object) -> None:
     """
     Queue notifications for the content objects that carry the newly archived tags.
