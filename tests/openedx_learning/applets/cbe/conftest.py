@@ -9,7 +9,8 @@ from organizations.models import Organization
 from rest_framework.test import APIClient
 
 from openedx_catalog.models import CatalogCourse, CourseRun
-from openedx_learning.applets.cbe.rest_api.learner_resolver import LearnerResolver, set_learner_resolver
+from openedx_learning.api import set_learner_resolver
+from openedx_learning.applets.cbe.rest_api.learner_resolver import LearnerResolver
 from openedx_learning.models import (
     CompetencyCriteriaGroup,
     CompetencyMasteryStatus,

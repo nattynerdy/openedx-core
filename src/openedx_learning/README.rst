@@ -66,7 +66,7 @@ its own callable with ``set_learner_resolver`` at startup:
         name = "my_host_app"
 
         def ready(self):
-            from openedx_learning.applets.cbe.rest_api.learner_resolver import set_learner_resolver
+            from openedx_learning.api import set_learner_resolver
 
             from .resolvers import learner_resolver
 
