@@ -32,6 +32,7 @@ from openedx_learning.api import (
     update_competency_criteria_group,
 )
 from openedx_learning.applets.cbe import api as cbe_api
+from openedx_learning.applets.cbe import signal_handlers
 from openedx_learning.applets.cbe.api import _cascade_remove_from_group, _create_leaf_group
 from openedx_learning.models import (
     CompetencyCriteriaGroup,
@@ -174,6 +175,19 @@ def pause_before_the_criterion_is_created(monkeypatch: pytest.MonkeyPatch) -> Pa
     """Pause a rule create after it takes the Tag row lock and checks its group, before it writes the criterion."""
     pause = PausePoint()
     monkeypatch.setattr(cbe_api, "create_competency_criterion", pause.wrap(cbe_api.create_competency_criterion))
+    return pause
+
+
+def pause_after_the_group_cleanup_walk(monkeypatch: pytest.MonkeyPatch) -> PausePoint:
+    """Pause the first group cleanup after its walk, while its transaction still holds the Tag row lock."""
+    pause = PausePoint()
+    wait_until_released = pause.wrap(lambda: None)
+
+    def _walk_then_pause(group: CompetencyCriteriaGroup, user: Any) -> None:
+        _cascade_remove_from_group(group, user)
+        wait_until_released()
+
+    monkeypatch.setattr(signal_handlers, "_cascade_remove_from_group", _walk_then_pause)
     return pause
 
 
@@ -436,6 +450,43 @@ def test_the_cleanup_of_an_archived_object_tag_waits_for_a_create_in_the_same_gr
     assert CompetencyCriterion.objects.get(pk=criterion.pk).archived is True
     assert CompetencyCriterion.objects.get(pk=new_criterion.pk).archived is False
     assert not CompetencyCriteriaGroup.objects.filter(tag=leaf.tag, archived=True).exists()
+
+
+def test_two_tagging_deletes_in_sibling_leaves_leave_no_empty_group(
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    start: Callable[..., Worker],
+    tag: Tag,
+    course_run: CourseRun,
+    default_rule_profile: CompetencyRuleProfile,
+) -> None:
+    """
+    Two subsections whose rules are in sibling leaves, deleted at the same time, leave no group behind.
+
+    Without the Tag lock in the group cleanup, each cleanup would still see the other's leaf under the course-level
+    group and stop its walk there, leaving the course-level group and the root with nothing under them.
+    """
+    key = course_run.course_key
+    assert key is not None
+    object_ids = [f"block-v1:{key.org}+{key.course}+{key.run}+type@sequential+block@{block}" for block in ("s1", "s2")]
+    for object_id in object_ids:
+        object_tag = ObjectTag.objects.create(object_id=object_id, taxonomy=tag.taxonomy, tag=tag)
+        CompetencyCriterion.objects.create(
+            group=_create_leaf_group(tag, course_run), object_tag=object_tag, rule_profile=default_rule_profile,
+        )
+    pause = pause_after_the_group_cleanup_walk(monkeypatch)
+    try:
+        first_delete = start(delete_object_tags, object_ids[0])
+        pause.wait_until_reached()
+        second_delete = start(delete_object_tags, object_ids[1])
+        # The second delete's group cleanup is waiting for the Tag row lock.
+        assert second_delete.is_blocked()
+    finally:
+        pause.release.set()
+
+    first_delete.result()
+    second_delete.result()
+    assert not CompetencyCriteriaGroup.objects.filter(tag=tag).exists()
 
 
 def _grade_then_wait(

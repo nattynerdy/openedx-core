@@ -5,9 +5,11 @@ archiving of their ObjectTags, tags, and taxonomies.
 import json
 import logging
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from decimal import Decimal
 from io import BytesIO
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -52,6 +54,18 @@ OTHER_OBJECT_ID = "block-v1:Org1+Python100+Fall2026+problem+p2"
 THIRD_OBJECT_ID = "block-v1:Org1+Python100+Fall2026+problem+p3"
 FOURTH_OBJECT_ID = "block-v1:Org1+Python100+Fall2026+problem+p4"
 SPRING_OBJECT_ID = "block-v1:Org1+Python100+Spring2027+problem+p1"
+
+CaptureOnCommit = Callable[..., AbstractContextManager[Any]]
+
+
+@pytest.fixture(name="run_on_commit_callbacks_on_exit")
+def _run_on_commit_callbacks_on_exit(django_capture_on_commit_callbacks: CaptureOnCommit) -> CaptureOnCommit:
+    """Return a context manager that runs the callbacks registered for commit when its block exits."""
+
+    def run_on_commit_callbacks_on_exit() -> AbstractContextManager[Any]:
+        return django_capture_on_commit_callbacks(execute=True)
+
+    return run_on_commit_callbacks_on_exit
 
 
 def _create_root_course_level_and_leaf_groups(
@@ -127,6 +141,7 @@ def _newest_history_row(group: CompetencyCriteriaGroup):
 
 def test_tag_object_removal_removes_the_whole_empty_lineage(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """An ObjectTag removed through tag_object() takes its criterion and every group it leaves empty."""
     # root > Fall course level > leaf (rule on block p1)
@@ -134,13 +149,15 @@ def test_tag_object_removal_removes_the_whole_empty_lineage(
     make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
 
     # tag_object() deletes through a queryset, so the origin is a QuerySet[ObjectTag].
-    tag_object(object_tag.object_id, competency_taxonomy, [])
+    with run_on_commit_callbacks_on_exit():
+        tag_object(object_tag.object_id, competency_taxonomy, [])
 
     assert not CompetencyCriteriaGroup.objects.filter(pk__in=[root.pk, course_level.pk, leaf.pk]).exists()
 
 
 def test_a_sibling_leaf_with_a_criterion_keeps_the_course_level_group_and_the_root(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """A sibling leaf that still holds a criterion keeps the course-level group and the root in place."""
     # root > Fall course level > [leaf_a (rule on block p1), leaf_b (rule on block p2)]
@@ -150,14 +167,15 @@ def test_a_sibling_leaf_with_a_criterion_keeps_the_course_level_group_and_the_ro
     object_tag_of_leaf_b = make_object_tag(competency_taxonomy, tag, OTHER_OBJECT_ID)
     make_criterion(group=leaf_b, object_tag=object_tag_of_leaf_b, rule_profile=default_rule_profile)
 
-    delete_object_tags(object_tag.object_id)
+    with run_on_commit_callbacks_on_exit():
+        delete_object_tags(object_tag.object_id)
 
     assert not CompetencyCriteriaGroup.objects.filter(pk=leaf_a.pk).exists()
     assert CompetencyCriteriaGroup.objects.filter(pk__in=[root.pk, course_level.pk, leaf_b.pk]).count() == 3
 
 
 def test_queryset_origin_removes_both_leaves_the_course_level_group_and_the_root(
-    *, tag, course_run, object_tag, default_rule_profile,
+    *, tag, course_run, object_tag, default_rule_profile, run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """One ObjectTag with criteria in two leaves empties both leaves, the course-level group and the root."""
     # root > Fall course level > [leaf_1 (rule on block p1), leaf_2 (rule on block p1)]
@@ -166,7 +184,8 @@ def test_queryset_origin_removes_both_leaves_the_course_level_group_and_the_root
     make_criterion(group=leaf_1, object_tag=object_tag, rule_profile=default_rule_profile)
     make_criterion(group=leaf_2, object_tag=object_tag, rule_profile=default_rule_profile)
 
-    delete_object_tags(object_tag.object_id)  # a QuerySet[ObjectTag] origin
+    with run_on_commit_callbacks_on_exit():
+        delete_object_tags(object_tag.object_id)  # a QuerySet[ObjectTag] origin
 
     group_ids = [root.pk, course_level.pk, leaf_1.pk, leaf_2.pk]
     assert not CompetencyCriteriaGroup.objects.filter(pk__in=group_ids).exists()
@@ -174,6 +193,7 @@ def test_queryset_origin_removes_both_leaves_the_course_level_group_and_the_root
 
 def test_two_rules_in_one_leaf_deleted_together_remove_the_lineage_without_a_warning(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile, caplog,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """The second criterion's receiver finds the lineage already gone and has nothing to do."""
     # root > Fall course level > leaf (rule on block p1, rule on block p2)
@@ -182,7 +202,8 @@ def test_two_rules_in_one_leaf_deleted_together_remove_the_lineage_without_a_war
     make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
     make_criterion(group=leaf, object_tag=object_tag_on_block_p2, rule_profile=default_rule_profile)
 
-    ObjectTag.objects.filter(pk__in=[object_tag.pk, object_tag_on_block_p2.pk]).delete()
+    with run_on_commit_callbacks_on_exit():
+        ObjectTag.objects.filter(pk__in=[object_tag.pk, object_tag_on_block_p2.pk]).delete()
 
     assert not CompetencyCriteriaGroup.objects.filter(pk__in=[root.pk, course_level.pk, leaf.pk]).exists()
     assert not caplog.records
@@ -190,6 +211,7 @@ def test_two_rules_in_one_leaf_deleted_together_remove_the_lineage_without_a_war
 
 def test_two_competencies_on_one_subsection_clean_up_independently(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """Deleting a subsection's tags removes the lineage that is now empty and keeps the one still in use."""
     # competency A: root_a > Fall course level > leaf_a (rule on block p1)
@@ -203,7 +225,8 @@ def test_two_competencies_on_one_subsection_clean_up_independently(
     make_criterion(group=leaf_b, object_tag=object_tag_b_on_block_p1, rule_profile=default_rule_profile)
     make_criterion(group=leaf_b, object_tag=object_tag_on_block_p2, rule_profile=default_rule_profile)
 
-    delete_object_tags(object_tag.object_id)
+    with run_on_commit_callbacks_on_exit():
+        delete_object_tags(object_tag.object_id)
 
     assert not CompetencyCriteriaGroup.objects.filter(pk__in=[root_a.pk, course_a.pk, leaf_a.pk]).exists()
     assert CompetencyCriteriaGroup.objects.filter(pk__in=[root_b.pk, course_b.pk, leaf_b.pk]).count() == 3
@@ -277,6 +300,7 @@ def _delete_taxonomy(criterion, _user):
 def test_other_origins_never_run_the_group_walk(
     make_delete: Callable,
     *, user, tag, course_run, object_tag, default_rule_profile, monkeypatch,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """A criterion that goes away for any reason but its ObjectTag's deletion never makes the receiver walk."""
     # root > Fall course level > leaf (rule on block p1)
@@ -289,7 +313,8 @@ def test_other_origins_never_run_the_group_walk(
 
     monkeypatch.setattr(signal_handlers, "_cascade_remove_from_group", _record_group_walk_call)
 
-    make_delete(criterion, user)
+    with run_on_commit_callbacks_on_exit():
+        make_delete(criterion, user)
 
     assert not group_walk_calls
     assert not CompetencyCriterion.objects.filter(pk=criterion.pk).exists()
@@ -298,6 +323,7 @@ def test_other_origins_never_run_the_group_walk(
 
 def test_a_leaf_that_also_holds_an_archived_criterion_is_archived_not_removed(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """A leaf still holding an archived criterion is archived; a live sibling leaf keeps the ancestors unchanged."""
     # root > Fall course level > [leaf (rule on block p1, archived rule on block p2), other_leaf (rule on block p3)]
@@ -311,7 +337,8 @@ def test_a_leaf_that_also_holds_an_archived_criterion_is_archived_not_removed(
     object_tag_of_live_criterion = make_object_tag(competency_taxonomy, tag, THIRD_OBJECT_ID)
     make_criterion(group=other_leaf, object_tag=object_tag_of_live_criterion, rule_profile=default_rule_profile)
 
-    delete_object_tags(object_tag.object_id)
+    with run_on_commit_callbacks_on_exit():
+        delete_object_tags(object_tag.object_id)
 
     assert _archived(leaf) is True
     assert _archived(course_level) is False
@@ -321,6 +348,7 @@ def test_a_leaf_that_also_holds_an_archived_criterion_is_archived_not_removed(
 
 def test_a_course_level_group_left_with_only_archived_leaves_is_archived_too(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """A course-level group whose remaining leaves are all archived is archived; another course keeps the root."""
     # root > [Fall course level > [leaf_losing_its_only_rule (rule on block p1),
@@ -343,7 +371,8 @@ def test_a_course_level_group_left_with_only_archived_leaves_is_archived_too(
         rule_profile=default_rule_profile,
     )
 
-    delete_object_tags(object_tag.object_id)
+    with run_on_commit_callbacks_on_exit():
+        delete_object_tags(object_tag.object_id)
 
     assert not CompetencyCriteriaGroup.objects.filter(pk=leaf_losing_its_only_rule.pk).exists()
     assert _archived(course_level) is True
@@ -354,6 +383,7 @@ def test_a_course_level_group_left_with_only_archived_leaves_is_archived_too(
 
 def test_archiving_the_last_live_leaf_archives_every_ancestor_up_to_the_root(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """With only an archived rule left in the leaf, the leaf, the course-level group and the root are archived."""
     # root > Fall course level > leaf (rule on block p1, archived rule on block p2)
@@ -366,7 +396,8 @@ def test_archiving_the_last_live_leaf_archives_every_ancestor_up_to_the_root(
         archived=True,
     )
 
-    delete_object_tags(object_tag.object_id)
+    with run_on_commit_callbacks_on_exit():
+        delete_object_tags(object_tag.object_id)
 
     assert _archived(leaf) is True
     assert _archived(course_level) is True
@@ -375,6 +406,7 @@ def test_archiving_the_last_live_leaf_archives_every_ancestor_up_to_the_root(
 
 def test_the_cleanup_leaves_a_history_row_for_each_group_it_removes_or_archives(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """The history tables show the group the cleanup deleted and the group it archived."""
     # root > Fall course level > [leaf_losing_its_only_rule (rule on block p1),
@@ -389,7 +421,8 @@ def test_the_cleanup_leaves_a_history_row_for_each_group_it_removes_or_archives(
         archived=True,
     )
 
-    delete_object_tags(object_tag.object_id)
+    with run_on_commit_callbacks_on_exit():
+        delete_object_tags(object_tag.object_id)
 
     assert _newest_history_row(leaf_losing_its_only_rule).history_type == "-"
     newest_row_of_course_level = _newest_history_row(course_level)
@@ -398,7 +431,7 @@ def test_the_cleanup_leaves_a_history_row_for_each_group_it_removes_or_archives(
 
 
 def test_the_history_of_removed_groups_names_the_user_of_the_request_that_deleted_the_object_tag(
-    *, user, tag, course_run, object_tag, default_rule_profile,
+    *, user, tag, course_run, object_tag, default_rule_profile, run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """With a request in django-simple-history's context, as its middleware sets it, the groups' rows name its user."""
     # root > Fall course level > leaf (rule on block p1)
@@ -406,7 +439,8 @@ def test_the_history_of_removed_groups_names_the_user_of_the_request_that_delete
     make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
     HistoricalRecords.context.request = SimpleNamespace(user=user)
     try:
-        delete_object_tags(object_tag.object_id)
+        with run_on_commit_callbacks_on_exit():
+            delete_object_tags(object_tag.object_id)
     finally:
         del HistoricalRecords.context.request
 
@@ -444,8 +478,40 @@ def test_a_learner_demonstrates_the_competency_by_the_remaining_rule_once_the_ot
     assert competency_status.status_id == MasteryStatus.DEMONSTRATED
 
 
+@pytest.mark.parametrize("delete_course_run", [False, True], ids=["object_tag", "course_run"])
+def test_the_cleanup_waits_for_the_delete_to_commit(
+    delete_course_run: bool, *, tag, course_run, object_tag, default_rule_profile, django_capture_on_commit_callbacks,
+) -> None:
+    """Until the delete commits, everything its cleanup removes is still there."""
+    # root > Fall course level > leaf (rule on block p1)
+    root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
+    group_ids = [root.pk, course_level.pk, leaf.pk]
+
+    with django_capture_on_commit_callbacks() as callbacks:
+        if delete_course_run:
+            course_run.delete()
+        else:
+            delete_object_tags(object_tag.object_id)
+
+    # The course delete's own cascade takes the course-level group and the leaf, and no ObjectTag.
+    leftover_ids = [root.pk] if delete_course_run else group_ids
+    assert CompetencyCriteriaGroup.objects.filter(pk__in=leftover_ids).count() == len(leftover_ids)
+    assert ObjectTag.objects.filter(pk=object_tag.pk).exists() is delete_course_run
+
+    for callback in callbacks:
+        callback()
+
+    assert not CompetencyCriteriaGroup.objects.filter(pk__in=group_ids).exists()
+    assert not ObjectTag.objects.filter(pk=object_tag.pk).exists()
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError("boom"), OperationalError("Deadlock found")], ids=["error", "database_error"],
+)
 def test_a_group_cleanup_failure_leaves_the_groups_warns_and_lets_the_delete_finish(
-    *, tag, course_run, object_tag, default_rule_profile, monkeypatch, caplog,
+    error: Exception, *, tag, course_run, object_tag, default_rule_profile, monkeypatch, caplog,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """A failure inside the walk keeps every group, logs one warning with the traceback, and the delete completes."""
     # root > Fall course level > leaf (rule on block p1)
@@ -453,11 +519,12 @@ def test_a_group_cleanup_failure_leaves_the_groups_warns_and_lets_the_delete_fin
     criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
 
     def _fail_group_cleanup(*_args, **_kwargs):
-        raise RuntimeError("boom")
+        raise error
 
     monkeypatch.setattr(signal_handlers, "_cascade_remove_from_group", _fail_group_cleanup)
 
-    delete_object_tags(object_tag.object_id)
+    with run_on_commit_callbacks_on_exit():
+        delete_object_tags(object_tag.object_id)
 
     assert not CompetencyCriterion.objects.filter(pk=criterion.pk).exists()
     assert CompetencyCriteriaGroup.objects.filter(pk__in=[root.pk, course_level.pk, leaf.pk]).count() == 3
@@ -470,25 +537,9 @@ def test_a_group_cleanup_failure_leaves_the_groups_warns_and_lets_the_delete_fin
     assert record.exc_info is not None
 
 
-def test_a_lock_error_is_not_swallowed(
-    *, tag, course_run, object_tag, default_rule_profile, monkeypatch,
-) -> None:
-    """A database OperationalError, such as a MySQL deadlock, propagates out of the delete."""
-    # root > Fall course level > leaf (rule on block p1)
-    _, _, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
-    make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
-
-    def _deadlock(*_args, **_kwargs):
-        raise OperationalError("Deadlock found")
-
-    monkeypatch.setattr(signal_handlers, "_cascade_remove_from_group", _deadlock)
-
-    with pytest.raises(OperationalError):
-        delete_object_tags(object_tag.object_id)
-
-
 def test_a_failure_after_removing_the_leaf_rolls_the_removal_back(
     *, tag, course_run, object_tag, default_rule_profile, monkeypatch, caplog,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """A failure after the leaf was deleted undoes that deletion, so the leaf stays in place, empty."""
     # root > Fall course level > leaf (rule on block p1)
@@ -501,7 +552,8 @@ def test_a_failure_after_removing_the_leaf_rolls_the_removal_back(
 
     monkeypatch.setattr(signal_handlers, "_cascade_remove_from_group", _remove_the_leaf_then_fail)
 
-    delete_object_tags(object_tag.object_id)
+    with run_on_commit_callbacks_on_exit():
+        delete_object_tags(object_tag.object_id)
 
     assert CompetencyCriteriaGroup.objects.filter(pk__in=[root.pk, course_level.pk, leaf.pk]).count() == 3
     assert not CompetencyCriterion.objects.filter(pk=criterion.pk).exists()
@@ -519,13 +571,15 @@ def test_a_failure_after_removing_the_leaf_rolls_the_removal_back(
 )
 def test_deleting_the_only_course_under_a_root_removes_the_root_and_its_object_tags(
     delete: Callable, *, tag, course_run, object_tag, default_rule_profile,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """The root left with no course below it is removed, and so is the ObjectTag no criterion uses any more."""
     # root > Fall course level > leaf (rule on block p1)
     root, _, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
     make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
 
-    delete(course_run)
+    with run_on_commit_callbacks_on_exit():
+        delete(course_run)
 
     assert not CompetencyCriteriaGroup.objects.filter(pk=root.pk).exists()
     assert not ObjectTag.objects.filter(pk=object_tag.pk).exists()
@@ -533,6 +587,7 @@ def test_deleting_the_only_course_under_a_root_removes_the_root_and_its_object_t
 
 def test_the_root_survives_when_another_course_still_has_groups(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """A second course's groups under the same root keep the root in place and unarchived."""
     # root > [Fall course level > leaf (rule on block p1), Spring course level > spring_leaf (rule on Spring block p1)]
@@ -546,7 +601,8 @@ def test_the_root_survives_when_another_course_still_has_groups(
         rule_profile=default_rule_profile,
     )
 
-    course_run.delete()
+    with run_on_commit_callbacks_on_exit():
+        course_run.delete()
 
     assert CompetencyCriteriaGroup.objects.filter(pk=root.pk).exists()
     assert _archived(root) is False
@@ -554,6 +610,7 @@ def test_the_root_survives_when_another_course_still_has_groups(
 
 def test_the_root_is_archived_when_only_another_courses_archived_groups_remain(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """Deleting this course archives the root, and removes the ObjectTag no criterion uses any more."""
     # root > [Fall course level > leaf (rule on block p1),
@@ -571,7 +628,8 @@ def test_the_root_is_archived_when_only_another_courses_archived_groups_remain(
         archived=True,
     )
 
-    course_run.delete()
+    with run_on_commit_callbacks_on_exit():
+        course_run.delete()
 
     assert not ObjectTag.objects.filter(pk=object_tag.pk).exists()
     assert CompetencyCriteriaGroup.objects.filter(pk__in=[root.pk, spring_level.pk, spring_leaf.pk]).count() == 3
@@ -579,7 +637,7 @@ def test_the_root_is_archived_when_only_another_courses_archived_groups_remain(
 
 
 def test_an_already_locked_object_tag_nothing_uses_is_archived_by_a_course_deletion(
-    *, tag, course_run, object_tag, default_rule_profile,
+    *, tag, course_run, object_tag, default_rule_profile, run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """A locked ObjectTag that no criterion uses after the course is gone is archived, not deleted."""
     # root > Fall course level > leaf (rule on block p1)
@@ -587,7 +645,8 @@ def test_an_already_locked_object_tag_nothing_uses_is_archived_by_a_course_delet
     make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
     lock_object_tags_for_deletion([object_tag.pk])
 
-    course_run.delete()
+    with run_on_commit_callbacks_on_exit():
+        course_run.delete()
 
     object_tag_after_delete = ObjectTag.objects.get(pk=object_tag.pk)
     assert object_tag_after_delete.archived is True
@@ -595,7 +654,8 @@ def test_an_already_locked_object_tag_nothing_uses_is_archived_by_a_course_delet
 
 
 def test_one_delete_archives_a_locked_object_tag_and_removes_an_unlocked_one_with_its_groups(
-    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile, django_capture_on_commit_callbacks,
+    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """A single delete archives the locked ObjectTag and its rule, and cleans up after the unlocked one."""
     # competency A: root_a > Fall course level > leaf_a (rule on block p1, on the locked ObjectTag)
@@ -609,7 +669,7 @@ def test_one_delete_archives_a_locked_object_tag_and_removes_an_unlocked_one_wit
     criterion_b = make_criterion(group=leaf_b, object_tag=object_tag_b, rule_profile=default_rule_profile)
     lock_object_tags_for_deletion([object_tag.pk])
 
-    with django_capture_on_commit_callbacks(execute=True):
+    with run_on_commit_callbacks_on_exit():
         delete_object_tags(shared_object_id)
 
     assert ObjectTag.objects.get(pk=object_tag.pk).archived is True
@@ -621,7 +681,7 @@ def test_one_delete_archives_a_locked_object_tag_and_removes_an_unlocked_one_wit
 
 
 def test_a_course_with_learner_status_cannot_be_deleted(
-    *, user, now, tag, course_run, object_tag, default_rule_profile,
+    *, user, now, tag, course_run, object_tag, default_rule_profile, run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """Learner status on a criterion blocks the course deletion, and nothing is cleaned up."""
     # root > Fall course level > leaf (rule on block p1, with a learner status)
@@ -631,7 +691,7 @@ def test_a_course_with_learner_status_cannot_be_deleted(
         user=user, criterion=criterion, status_id=MasteryStatus.DEMONSTRATED, created=now, modified=now,
     )
 
-    with pytest.raises(ProtectedError):
+    with pytest.raises(ProtectedError), run_on_commit_callbacks_on_exit():
         course_run.delete()
 
     assert CourseRun.objects.filter(pk=course_run.pk).exists()
@@ -642,6 +702,7 @@ def test_a_course_with_learner_status_cannot_be_deleted(
 
 def test_two_runs_sharing_a_root_deleted_in_one_queryset_remove_the_root_once(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """The second course-level group finds the root already gone, and still cleans up its object tags."""
     # root > [Fall course level > leaf (rule on block p1), Spring course level > spring_leaf (rule on Spring block p1)]
@@ -653,22 +714,31 @@ def test_two_runs_sharing_a_root_deleted_in_one_queryset_remove_the_root_once(
     make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
     make_criterion(group=spring_leaf, object_tag=spring_object_tag, rule_profile=default_rule_profile)
 
-    CourseRun.objects.filter(pk__in=[course_run.pk, spring_run.pk]).delete()
+    with run_on_commit_callbacks_on_exit():
+        CourseRun.objects.filter(pk__in=[course_run.pk, spring_run.pk]).delete()
 
     assert not CompetencyCriteriaGroup.objects.filter(pk=root.pk).exists()
     assert not ObjectTag.objects.filter(pk__in=[object_tag.pk, spring_object_tag.pk]).exists()
 
 
-def _delete_the_object_tags_then_the_course_run(course_run: CourseRun, object_id: str) -> None:
-    """Delete the object's ObjectTags, then the course run."""
-    delete_object_tags(object_id)
-    course_run.delete()
+def _delete_the_object_tags_then_the_course_run(
+    course_run: CourseRun, object_id: str, commit: CaptureOnCommit,
+) -> None:
+    """Delete the object's ObjectTags, then the course run, committing after each."""
+    with commit():
+        delete_object_tags(object_id)
+    with commit():
+        course_run.delete()
 
 
-def _delete_the_course_run_then_the_object_tags(course_run: CourseRun, object_id: str) -> None:
-    """Delete the course run, then the object's ObjectTags, of which none is left."""
-    course_run.delete()
-    delete_object_tags(object_id)
+def _delete_the_course_run_then_the_object_tags(
+    course_run: CourseRun, object_id: str, commit: CaptureOnCommit,
+) -> None:
+    """Delete the course run, then the object's ObjectTags, of which none is left, committing after each."""
+    with commit():
+        course_run.delete()
+    with commit():
+        delete_object_tags(object_id)
 
 
 @pytest.mark.parametrize(
@@ -678,21 +748,26 @@ def _delete_the_course_run_then_the_object_tags(course_run: CourseRun, object_id
 )
 def test_deleting_the_object_tag_and_the_course_run_in_either_order_leaves_no_group_and_no_object_tag(
     delete_both: Callable, *, tag, course_run, object_tag, default_rule_profile, caplog,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """Whichever delete comes first, the second finds nothing left to clean up, and nothing warns."""
     # root > Fall course level > leaf (rule on block p1)
     _, _, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
     make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
 
-    delete_both(course_run, object_tag.object_id)
+    delete_both(course_run, object_tag.object_id, run_on_commit_callbacks_on_exit)
 
     assert not CompetencyCriteriaGroup.objects.filter(tag=tag).exists()
     assert not ObjectTag.objects.filter(pk=object_tag.pk).exists()
     assert not caplog.records
 
 
+@pytest.mark.parametrize(
+    "error", [RuntimeError("boom"), OperationalError("Deadlock found")], ids=["error", "database_error"],
+)
 def test_a_failed_object_tag_cleanup_warns_keeps_the_object_tags_and_lets_the_delete_finish(
-    *, tag, course_run, object_tag, default_rule_profile, monkeypatch, caplog,
+    error: Exception, *, tag, course_run, object_tag, default_rule_profile, monkeypatch, caplog,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """The object tag cleanup failing never undoes the course deletion or the root removal."""
     # root > Fall course level > leaf (rule on block p1)
@@ -701,11 +776,12 @@ def test_a_failed_object_tag_cleanup_warns_keeps_the_object_tags_and_lets_the_de
     course_run_pk = course_run.pk
 
     def _fail_object_tag_cleanup(*_args, **_kwargs):
-        raise RuntimeError("boom")
+        raise error
 
     monkeypatch.setattr(signal_handlers, "_archive_or_delete_unused_object_tags", _fail_object_tag_cleanup)
 
-    course_run.delete()
+    with run_on_commit_callbacks_on_exit():
+        course_run.delete()
 
     assert not CourseRun.objects.filter(pk=course_run_pk).exists()
     assert not CompetencyCriteriaGroup.objects.filter(pk=root.pk).exists()
@@ -718,6 +794,7 @@ def test_a_failed_object_tag_cleanup_warns_keeps_the_object_tags_and_lets_the_de
 
 def test_a_failure_after_deleting_the_object_tags_rolls_that_deletion_back(
     *, tag, course_run, object_tag, default_rule_profile, monkeypatch, caplog,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """A failure after the ObjectTag was deleted undoes that deletion, while the course is still deleted."""
     # root > Fall course level > leaf (rule on block p1)
@@ -731,7 +808,8 @@ def test_a_failure_after_deleting_the_object_tags_rolls_that_deletion_back(
 
     monkeypatch.setattr(signal_handlers, "_archive_or_delete_unused_object_tags", _delete_the_object_tags_then_fail)
 
-    course_run.delete()
+    with run_on_commit_callbacks_on_exit():
+        course_run.delete()
 
     assert not CourseRun.objects.filter(pk=course_run_pk).exists()
     assert ObjectTag.objects.filter(pk=object_tag.pk).exists()
@@ -741,6 +819,7 @@ def test_a_failure_after_deleting_the_object_tags_rolls_that_deletion_back(
 
 def test_a_failed_group_cleanup_on_a_course_run_delete_warns_and_lets_the_delete_finish(
     *, tag, course_run, object_tag, default_rule_profile, monkeypatch, caplog,
+    run_on_commit_callbacks_on_exit: CaptureOnCommit,
 ) -> None:
     """
     A failing walk keeps the root, and the object tag cleanup still runs.
@@ -757,7 +836,8 @@ def test_a_failed_group_cleanup_on_a_course_run_delete_warns_and_lets_the_delete
 
     monkeypatch.setattr(signal_handlers, "_cascade_remove_from_group", _fail_group_cleanup)
 
-    course_run.delete()
+    with run_on_commit_callbacks_on_exit():
+        course_run.delete()
 
     assert not CourseRun.objects.filter(pk=course_run_pk).exists()
     assert CompetencyCriteriaGroup.objects.filter(pk=root.pk).exists()
@@ -770,23 +850,6 @@ def test_a_failed_group_cleanup_on_a_course_run_delete_warns_and_lets_the_delete
         f"{course_run_pk}; CompetencyCriteriaGroup left in place: {root.pk}"
     )
     assert record.exc_info is not None
-
-
-def test_a_lock_error_in_the_object_tag_cleanup_is_not_swallowed(
-    *, tag, course_run, object_tag, default_rule_profile, monkeypatch,
-) -> None:
-    """A database OperationalError raised by the object tag cleanup propagates out of the course delete."""
-    # root > Fall course level > leaf (rule on block p1)
-    _, _, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
-    make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
-
-    def _deadlock(*_args, **_kwargs):
-        raise OperationalError("Deadlock found")
-
-    monkeypatch.setattr(signal_handlers, "_archive_or_delete_unused_object_tags", _deadlock)
-
-    with pytest.raises(OperationalError):
-        course_run.delete()
 
 
 def test_two_criteria_in_one_group_archive_the_group_once(
