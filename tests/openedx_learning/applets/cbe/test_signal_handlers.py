@@ -14,6 +14,7 @@ import pytest
 from django.apps import apps
 from django.db import OperationalError, transaction
 from django.db.models import ProtectedError
+from django.test import TestCase
 from simple_history.models import HistoricalRecords
 
 from openedx_catalog.models import CourseRun
@@ -94,9 +95,14 @@ def _newest_criterion_history_row(criterion: CompetencyCriterion):
 
 
 def _archive_locked_object_tag(object_tag: ObjectTag, taxonomy: CompetencyTaxonomy) -> None:
-    """Lock ``object_tag`` and remove it with tag_object(), which archives it instead of deleting it."""
+    """
+    Lock ``object_tag`` and remove it with tag_object(), which archives it instead of deleting it.
+
+    Runs the cleanup that the archive registers to run after its commit.
+    """
     lock_object_tags_for_deletion([object_tag.pk])
-    tag_object(object_tag.object_id, taxonomy, [])
+    with TestCase.captureOnCommitCallbacks(execute=True):
+        tag_object(object_tag.object_id, taxonomy, [])
 
 
 def _record_learner_status(user, now, criterion: CompetencyCriterion) -> StudentCompetencyCriterionStatus:
@@ -204,9 +210,14 @@ def test_two_competencies_on_one_subsection_clean_up_independently(
 
 
 def _delete_the_locked_object_tag_with_delete_object_tags(object_tag: ObjectTag, _taxonomy: CompetencyTaxonomy) -> None:
-    """Lock ``object_tag`` and delete it with delete_object_tags(), which archives it instead."""
+    """
+    Lock ``object_tag`` and delete it with delete_object_tags(), which archives it instead.
+
+    Runs the cleanup that the archive registers to run after its commit.
+    """
     lock_object_tags_for_deletion([object_tag.pk])
-    delete_object_tags(object_tag.object_id)
+    with TestCase.captureOnCommitCallbacks(execute=True):
+        delete_object_tags(object_tag.object_id)
 
 
 @pytest.mark.parametrize(
@@ -584,7 +595,7 @@ def test_an_already_locked_object_tag_nothing_uses_is_archived_by_a_course_delet
 
 
 def test_one_delete_archives_a_locked_object_tag_and_removes_an_unlocked_one_with_its_groups(
-    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile, django_capture_on_commit_callbacks,
 ) -> None:
     """A single delete archives the locked ObjectTag and its rule, and cleans up after the unlocked one."""
     # competency A: root_a > Fall course level > leaf_a (rule on block p1, on the locked ObjectTag)
@@ -598,7 +609,8 @@ def test_one_delete_archives_a_locked_object_tag_and_removes_an_unlocked_one_wit
     criterion_b = make_criterion(group=leaf_b, object_tag=object_tag_b, rule_profile=default_rule_profile)
     lock_object_tags_for_deletion([object_tag.pk])
 
-    delete_object_tags(shared_object_id)
+    with django_capture_on_commit_callbacks(execute=True):
+        delete_object_tags(shared_object_id)
 
     assert ObjectTag.objects.get(pk=object_tag.pk).archived is True
     assert _criterion_archived(criterion_a) is True
@@ -778,7 +790,7 @@ def test_a_lock_error_in_the_object_tag_cleanup_is_not_swallowed(
 
 
 def test_two_criteria_in_one_group_archive_the_group_once(
-    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile, django_capture_on_commit_callbacks,
 ) -> None:
     """Both criteria are archived, and the group they share is written once, not once per criterion."""
     # root > Fall course level > leaf (rule on block p1, rule on block p2)
@@ -789,7 +801,8 @@ def test_two_criteria_in_one_group_archive_the_group_once(
     lock_object_tags_for_deletion([object_tag.pk, other_object_tag.pk])
     leaf_history = _history_count("CompetencyCriteriaGroup", [leaf.pk])
 
-    ObjectTag.objects.filter(pk__in=[object_tag.pk, other_object_tag.pk]).delete()
+    with django_capture_on_commit_callbacks(execute=True):
+        ObjectTag.objects.filter(pk__in=[object_tag.pk, other_object_tag.pk]).delete()
 
     assert CompetencyCriterion.objects.filter(pk__in=[first.pk, second.pk], archived=True).count() == 2
     assert _archived(leaf) is True
@@ -884,13 +897,12 @@ def test_a_live_sibling_criterion_stops_the_archive_walk(
 
 
 def test_archiving_the_object_tag_of_an_already_archived_rule_changes_nothing_more(
-    *, user, now, tag, course_run, object_tag, default_rule_profile, django_assert_num_queries,
+    *, user, now, tag, course_run, object_tag, default_rule_profile, django_capture_on_commit_callbacks,
 ) -> None:
     """
     Archiving a criterion through the authoring API archives its ObjectTag, and that signal changes nothing more.
 
-    The receiver is reached, finds no live criterion, and writes no further history row. Sent again, it runs one
-    query, so it takes no group lock.
+    The cleanup runs after the commit, finds no live criterion, and writes no further history row.
     """
     # root > Fall course level > leaf (rule with a learner status)
     root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
@@ -908,7 +920,8 @@ def test_archiving_the_object_tag_of_an_already_archived_rule_changes_nothing_mo
 
     object_tags_archived.connect(_record_sent_ids)
     try:
-        delete_or_archive_competency_criterion(criterion.id, user)
+        with django_capture_on_commit_callbacks(execute=True):
+            delete_or_archive_competency_criterion(criterion.id, user)
     finally:
         object_tags_archived.disconnect(_record_sent_ids)
 
@@ -920,20 +933,21 @@ def test_archiving_the_object_tag_of_an_already_archived_rule_changes_nothing_mo
     assert _archived(root) is True
     assert _history_count("CompetencyCriterion", [criterion.pk]) == criterion_history + 1
     assert _history_count("CompetencyCriteriaGroup", group_ids) == group_history + len(group_ids)
-    with django_assert_num_queries(1):
-        object_tags_archived.send(sender=ObjectTag, object_tag_ids=sent[0])
 
 
 def test_the_object_tag_signal_from_a_group_archive_changes_nothing_more(
-    *, user, now, tag, course_run, object_tag, default_rule_profile, django_assert_num_queries,
+    *, user, now, tag, course_run, object_tag, default_rule_profile, django_capture_on_commit_callbacks,
 ) -> None:
-    """The signal sent from inside a group archive's own cleanup finds no live criteria and runs one query."""
+    """The cleanup of the signal a group archive sends finds no live criteria and writes no further history row."""
     # root > Fall course level > leaf (rule with a learner status)
-    _, _, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
+    root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
     criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
     StudentCompetencyCriterionStatus.objects.create(
         user=user, criterion=criterion, status_id=MasteryStatus.DEMONSTRATED, created=now, modified=now,
     )
+    group_ids = [leaf.pk, course_level.pk, root.pk]
+    criterion_history = _history_count("CompetencyCriterion", [criterion.pk])
+    group_history = _history_count("CompetencyCriteriaGroup", group_ids)
     sent: list[list[int]] = []
 
     def _record_sent_ids(object_tag_ids, **_kwargs):
@@ -941,18 +955,19 @@ def test_the_object_tag_signal_from_a_group_archive_changes_nothing_more(
 
     object_tags_archived.connect(_record_sent_ids)
     try:
-        delete_or_archive_competency_criteria_group(leaf.pk, user)
+        with django_capture_on_commit_callbacks(execute=True):
+            delete_or_archive_competency_criteria_group(leaf.pk, user)
     finally:
         object_tags_archived.disconnect(_record_sent_ids)
 
     assert _criterion_archived(criterion) is True
     assert sent == [[object_tag.pk]]
-    with django_assert_num_queries(1):
-        object_tags_archived.send(sender=ObjectTag, object_tag_ids=sent[0])
+    assert _history_count("CompetencyCriterion", [criterion.pk]) == criterion_history + 1
+    assert _history_count("CompetencyCriteriaGroup", group_ids) == group_history + len(group_ids)
 
 
 def test_object_tags_archived_sent_twice_writes_nothing_the_second_time(
-    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile,
+    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile, django_capture_on_commit_callbacks,
 ) -> None:
     """Sending the same ids again, as a concurrent archive can, writes no history row."""
     # root > Fall course level > leaf (rule)
@@ -963,14 +978,15 @@ def test_object_tags_archived_sent_twice_writes_nothing_the_second_time(
     criterion_history = _history_count("CompetencyCriterion", [criterion.pk])
     group_history = _history_count("CompetencyCriteriaGroup", group_ids)
 
-    object_tags_archived.send(sender=ObjectTag, object_tag_ids=[object_tag.pk])
+    with django_capture_on_commit_callbacks(execute=True):
+        object_tags_archived.send(sender=ObjectTag, object_tag_ids=[object_tag.pk])
 
     assert _history_count("CompetencyCriterion", [criterion.pk]) == criterion_history
     assert _history_count("CompetencyCriteriaGroup", group_ids) == group_history
 
 
 def test_object_tags_archived_for_a_live_object_tag_changes_nothing(
-    *, tag, course_run, object_tag, default_rule_profile,
+    *, tag, course_run, object_tag, default_rule_profile, django_capture_on_commit_callbacks,
 ) -> None:
     """A signal that names an ObjectTag that is not archived leaves its live criterion and groups alone."""
     # root > Fall course level > leaf (rule)
@@ -978,7 +994,8 @@ def test_object_tags_archived_for_a_live_object_tag_changes_nothing(
     criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
     group_history = _history_count("CompetencyCriteriaGroup", [leaf.pk, course_level.pk, root.pk])
 
-    object_tags_archived.send(sender=ObjectTag, object_tag_ids=[object_tag.pk])
+    with django_capture_on_commit_callbacks(execute=True):
+        object_tags_archived.send(sender=ObjectTag, object_tag_ids=[object_tag.pk])
 
     assert _criterion_archived(criterion) is False
     assert _archived(leaf) is False
@@ -987,11 +1004,11 @@ def test_object_tags_archived_for_a_live_object_tag_changes_nothing(
     assert _history_count("CompetencyCriteriaGroup", [leaf.pk, course_level.pk, root.pk]) == group_history
 
 
-def test_the_object_tag_archive_cleans_up_groups_in_tag_then_group_order(
-    *, competency_taxonomy, tag, course_run, default_rule_profile,
+def test_the_object_tag_archive_cleans_up_competencies_in_tag_order(
+    *, competency_taxonomy, tag, course_run, default_rule_profile, django_capture_on_commit_callbacks,
 ) -> None:
     """
-    Groups are cleaned up by competency tag, then by group, so every receiver takes the Tag locks in one order.
+    Competencies are cleaned up in the order of their tags.
 
     The second competency's groups are created first, so they have the lower primary keys, while its tag has the
     higher one. Only the receiver's ordering makes the first competency's group the first one written, which shows in
@@ -1008,7 +1025,8 @@ def test_the_object_tag_archive_cleans_up_groups_in_tag_then_group_order(
     make_criterion(group=leaf_a, object_tag=object_tag_a, rule_profile=default_rule_profile)
     lock_object_tags_for_deletion([object_tag_a.pk, object_tag_b.pk])
 
-    delete_object_tags(OTHER_OBJECT_ID)
+    with django_capture_on_commit_callbacks(execute=True):
+        delete_object_tags(OTHER_OBJECT_ID)
 
     assert _newest_history_row(leaf_a).history_id < _newest_history_row(leaf_b).history_id
 
@@ -1016,7 +1034,7 @@ def test_the_object_tag_archive_cleans_up_groups_in_tag_then_group_order(
 def test_a_failed_object_tag_archive_cleanup_warns_and_leaves_the_criteria_unarchived(
     *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile, monkeypatch, caplog,
 ) -> None:
-    """A failure after the writes undoes that group's savepoint, criterion archive included; the archive stands."""
+    """A failure after the writes undoes the whole cleanup, criterion archive included; the archive stands."""
     # root > Fall course level > leaf (rule)
     root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
     criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
@@ -1037,16 +1055,16 @@ def test_a_failed_object_tag_archive_cleanup_warns_and_leaves_the_criteria_unarc
     [record] = caplog.records
     assert record.levelno == logging.WARNING
     assert record.getMessage() == (
-        f"Group cleanup failed after ObjectTags [{object_tag.pk}] archived; "
-        f"CompetencyCriteriaGroup left in place: {leaf.pk}"
+        f"Criteria cleanup failed after ObjectTags [{object_tag.pk}] archived; "
+        f"criteria and groups left in place for competency Tag {tag.pk}"
     )
     assert record.exc_info is not None
 
 
-def test_a_lock_error_in_the_object_tag_archive_cleanup_is_not_swallowed(
-    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile, monkeypatch,
+def test_a_lock_error_in_the_object_tag_archive_cleanup_warns_and_lets_the_archive_finish(
+    *, tag, course_run, competency_taxonomy, object_tag, default_rule_profile, monkeypatch, caplog,
 ) -> None:
-    """A database OperationalError propagates out of the archive that triggered the receiver, and undoes it."""
+    """A database OperationalError in the cleanup is logged as a warning, and the archive stays committed."""
     # root > Fall course level > leaf (rule)
     _, _, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
     criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
@@ -1056,16 +1074,24 @@ def test_a_lock_error_in_the_object_tag_archive_cleanup_is_not_swallowed(
 
     monkeypatch.setattr(signal_handlers, "_cascade_remove_from_group", _deadlock)
 
-    with pytest.raises(OperationalError):
-        _archive_locked_object_tag(object_tag, competency_taxonomy)
+    _archive_locked_object_tag(object_tag, competency_taxonomy)
 
-    assert ObjectTag.objects.get(pk=object_tag.pk).archived is False
+    assert ObjectTag.objects.get(pk=object_tag.pk).archived is True
     assert _criterion_archived(criterion) is False
+    assert _archived(leaf) is False
+    [warning] = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert f"ObjectTags [{object_tag.pk}] archived" in warning.getMessage()
+    assert warning.exc_info is not None
 
 
 def _archive_tags_through_the_taxonomy(taxonomy: CompetencyTaxonomy, *tags: Tag) -> None:
-    """Archive ``tags``, each of which must have a deletion-locked ObjectTag."""
-    taxonomy.delete_tags([competency_tag.value for competency_tag in tags])
+    """
+    Archive ``tags``, each of which must have a deletion-locked ObjectTag.
+
+    Runs the cleanups that the archive registers to run after its commit.
+    """
+    with TestCase.captureOnCommitCallbacks(execute=True):
+        taxonomy.delete_tags([competency_tag.value for competency_tag in tags])
     for competency_tag in tags:
         assert Tag.objects.get(pk=competency_tag.pk).archived is True
 
@@ -1186,7 +1212,7 @@ def test_archiving_a_tag_leaves_an_object_tag_revived_after_its_rule_was_archive
 
 
 def test_import_replace_omitting_a_locked_competency_tag_archives_its_tree(
-    *, competency_taxonomy, tag, course_run, object_tag, default_rule_profile,
+    *, competency_taxonomy, tag, course_run, object_tag, default_rule_profile, django_capture_on_commit_callbacks,
 ) -> None:
     """A replace import that omits a competency tag with a locked ObjectTag archives the competency's tree."""
     # root > Fall course level > leaf (rule)
@@ -1197,7 +1223,8 @@ def test_import_replace_omitting_a_locked_competency_tag_archives_its_tree(
     lock_object_tags_for_deletion([object_tag.pk])
     file = BytesIO(json.dumps({"tags": [{"id": "COMP-B", "value": "Beta"}]}).encode())
 
-    result, _task, _plan = import_tags(competency_taxonomy, file, ParserFormat.JSON, replace=True)
+    with django_capture_on_commit_callbacks(execute=True):
+        result, _task, _plan = import_tags(competency_taxonomy, file, ParserFormat.JSON, replace=True)
 
     assert result
     assert Tag.objects.get(pk=tag.pk).archived is True
@@ -1227,7 +1254,7 @@ def test_import_replace_omitting_an_unlocked_competency_tag_removes_its_tree(
 
 
 def test_import_replace_omitting_a_parent_and_its_children_archives_or_removes_each_competency_tree(
-    *, user, now, competency_taxonomy, tag, course_run, default_rule_profile,
+    *, user, now, competency_taxonomy, tag, course_run, default_rule_profile, django_capture_on_commit_callbacks,
 ) -> None:
     """
     Child C has a locked ObjectTag and child D has none, and the import omits their parent P and both of them.
@@ -1262,7 +1289,8 @@ def test_import_replace_omitting_a_parent_and_its_children_archives_or_removes_e
     lock_object_tags_for_deletion([object_tag_c.pk])
     file = BytesIO(json.dumps({"tags": [{"id": "COMP-B", "value": "Beta"}]}).encode())
 
-    result, _task, _plan = import_tags(competency_taxonomy, file, ParserFormat.JSON, replace=True)
+    with django_capture_on_commit_callbacks(execute=True):
+        result, _task, _plan = import_tags(competency_taxonomy, file, ParserFormat.JSON, replace=True)
 
     assert result
     assert Tag.objects.get(pk=tag.pk).archived is True
@@ -1279,6 +1307,7 @@ def test_import_replace_omitting_a_parent_and_its_children_archives_or_removes_e
 
 def test_archiving_a_taxonomy_archives_every_competency_tree_in_it_in_tag_order(
     *, user, now, competency_taxonomy, tag, course_run, object_tag, default_rule_profile,
+    django_capture_on_commit_callbacks,
 ) -> None:
     """
     delete_taxonomy() archives every competency's tree in that taxonomy and leaves another taxonomy's trees live.
@@ -1312,7 +1341,8 @@ def test_archiving_a_taxonomy_archives_every_competency_tree_in_it_in_tag_order(
     lock_object_tags_for_deletion([object_tag.pk])
     history_elsewhere = _history_count("CompetencyCriteriaGroup", [root_e.pk, course_level_e.pk, leaf_e.pk])
 
-    delete_taxonomy(competency_taxonomy)
+    with django_capture_on_commit_callbacks(execute=True):
+        delete_taxonomy(competency_taxonomy)
 
     assert CompetencyTaxonomy.objects.get(pk=competency_taxonomy.pk).archived is True
     assert _newest_history_row(root_a).history_id < _newest_history_row(root_b).history_id
@@ -1339,7 +1369,7 @@ def test_archiving_a_taxonomy_archives_every_competency_tree_in_it_in_tag_order(
 )
 def test_a_tag_or_taxonomy_signal_for_live_rows_changes_nothing(
     signal, sender, ids_argument, id_of,
-    *, competency_taxonomy, tag, course_run, object_tag, default_rule_profile,
+    *, competency_taxonomy, tag, course_run, object_tag, default_rule_profile, django_capture_on_commit_callbacks,
 ) -> None:
     """A signal that names a tag or taxonomy that is not archived leaves the competency's live tree alone."""
     # root > Fall course level > leaf (rule)
@@ -1348,7 +1378,8 @@ def test_a_tag_or_taxonomy_signal_for_live_rows_changes_nothing(
     group_ids = [leaf.pk, course_level.pk, root.pk]
     group_history = _history_count("CompetencyCriteriaGroup", group_ids)
 
-    signal.send(sender=sender, **{ids_argument: [id_of(tag, competency_taxonomy)]})
+    with django_capture_on_commit_callbacks(execute=True):
+        signal.send(sender=sender, **{ids_argument: [id_of(tag, competency_taxonomy)]})
 
     assert _criterion_archived(criterion) is False
     assert _archived(leaf) is False
@@ -1363,11 +1394,10 @@ def test_a_tree_archive_for_a_root_that_is_gone_does_nothing(
     """A root group removed between the receiver's read and the lock leaves nothing to archive, and no warning."""
     root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
     criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
-    root_id = root.pk
     CompetencyCriteriaGroup.objects.filter(pk__in=[leaf.pk, course_level.pk, root.pk]).delete()
     criterion_history = _history_count("CompetencyCriterion", [criterion.pk])
 
-    signal_handlers._archive_criteria_tree(root_id, tag.pk, "test")  # pylint: disable=protected-access
+    signal_handlers._archive_criteria_tree(tag.pk, "test")  # pylint: disable=protected-access
 
     assert not caplog.records
     assert _history_count("CompetencyCriterion", [criterion.pk]) == criterion_history
@@ -1389,7 +1419,7 @@ def test_a_failed_tree_archive_undoes_only_that_competency(
 
     def _archive_the_root_then_fail_for_the_first_competency(target_group, *args):
         if target_group.tag_id == tag.pk:
-            # Write something first, so the test shows the savepoint undoing it.
+            # Write something first, so the test shows the cleanup's transaction undoing it.
             target_group.archived = True
             target_group.save(update_fields=["archived"])
             raise RuntimeError("boom")
@@ -1413,15 +1443,16 @@ def test_a_failed_tree_archive_undoes_only_that_competency(
     assert _criterion_archived(criterion_b) is True
     [warning] = [record for record in caplog.records if record.levelno == logging.WARNING]
     assert warning.getMessage() == (
-        f"Group cleanup failed after Tag {tag.pk} archived; CompetencyCriteriaGroup left in place: {root_a.pk}"
+        f"Criteria cleanup failed after Tag {tag.pk} archived; "
+        f"criteria and groups left in place for competency Tag {tag.pk}"
     )
     assert warning.exc_info is not None
 
 
-def test_a_lock_error_in_the_tree_archive_is_not_swallowed(
-    *, competency_taxonomy, tag, course_run, object_tag, default_rule_profile, monkeypatch,
+def test_a_lock_error_in_the_tree_archive_warns_and_lets_the_archive_finish(
+    *, competency_taxonomy, tag, course_run, object_tag, default_rule_profile, monkeypatch, caplog,
 ) -> None:
-    """A database OperationalError propagates out of the archive that triggered the receiver, and undoes it."""
+    """A database OperationalError in the cleanup is logged as a warning, and the archive stays committed."""
     # root > Fall course level > leaf (rule)
     root, course_level, leaf = _create_root_course_level_and_leaf_groups(tag, course_run)
     criterion = make_criterion(group=leaf, object_tag=object_tag, rule_profile=default_rule_profile)
@@ -1432,14 +1463,16 @@ def test_a_lock_error_in_the_tree_archive_is_not_swallowed(
 
     monkeypatch.setattr(signal_handlers, "_archive_competency_criteria_subtree", _deadlock)
 
-    with pytest.raises(OperationalError):
-        _archive_tags_through_the_taxonomy(competency_taxonomy, tag)
+    _archive_tags_through_the_taxonomy(competency_taxonomy, tag)
 
-    assert Tag.objects.get(pk=tag.pk).archived is False
+    assert Tag.objects.get(pk=tag.pk).archived is True
     assert _criterion_archived(criterion) is False
     assert _archived(root) is False
     assert _archived(course_level) is False
     assert _archived(leaf) is False
+    [warning] = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert f"Tag {tag.pk} archived" in warning.getMessage()
+    assert warning.exc_info is not None
 
 
 @pytest.mark.parametrize("archive_what", ["tag", "taxonomy"])
