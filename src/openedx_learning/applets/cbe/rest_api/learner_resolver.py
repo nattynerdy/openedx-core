@@ -2,18 +2,22 @@
 Chooses whose competency statuses a learner-facing request may read.
 
 The choice depends on the deployment (for example, the LMS lets course staff read an enrolled learner's data and
-supports masquerading), so it is delegated to a callable that a host can replace.
+supports masquerading), so it is delegated to a callable that a host can replace with :func:`set_learner_resolver`.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import cast
 
-from django.conf import settings
 from django.contrib.auth.base_user import AbstractBaseUser
 from django.http import Http404
-from django.utils.module_loading import import_string
 from opaque_keys.edx.keys import CourseKey
 from rest_framework.request import Request
+
+LearnerResolver = Callable[[Request, CourseKey, int | None], AbstractBaseUser]
+
+# The resolver a host registered, or None for the built-in default.
+_registered_resolver: LearnerResolver | None = None
 
 
 def default_learner_resolver(request: Request, course_key: CourseKey, learner_id: int | None) -> AbstractBaseUser:
@@ -22,10 +26,10 @@ def default_learner_resolver(request: Request, course_key: CourseKey, learner_id
 
     UNSTABLE: the contract may change without a deprecation cycle while ADR 0008 is Proposed.
 
-    A host replaces it by setting the top-level Django setting ``OPENEDX_LEARNING_LEARNER_RESOLVER`` to the dotted
-    path of a callable ``resolver(request, course_key, learner_id) -> User``, where ``request`` is the
-    authenticated DRF ``Request``, ``course_key`` is the plain ``CourseKey`` of the course run, and ``learner_id``
-    is an ``int`` or ``None`` when the client did not name a learner. See
+    A host replaces it by passing :func:`set_learner_resolver` a callable
+    ``resolver(request, course_key, learner_id) -> User``, where ``request`` is the authenticated DRF ``Request``,
+    ``course_key`` is the plain ``CourseKey`` of the course run, and ``learner_id`` is an ``int`` or ``None`` when
+    the client did not name a learner. See
     ``docs/openedx_learning/decisions/0008-learner-resolver.rst`` for the rest of the contract.
 
     A resolver refuses with one of two exceptions, and visibility is checked first:
@@ -49,15 +53,26 @@ def default_learner_resolver(request: Request, course_key: CourseKey, learner_id
     raise Http404
 
 
-def resolve_learner(request: Request, course_key: CourseKey, learner_id: int | None) -> AbstractBaseUser:
+def set_learner_resolver(resolver: LearnerResolver | None) -> None:
     """
-    Return the user whose statuses the request may read, as decided by the configured resolver.
+    Register the callable that decides whose statuses a request may read.
 
     UNSTABLE: see :func:`default_learner_resolver`, which documents the contract.
 
-    Loads the callable at ``settings.OPENEDX_LEARNING_LEARNER_RESOLVER`` on every call, or uses
-    :func:`default_learner_resolver` when the setting is absent.
+    A host calls this once at startup, for example from its ``AppConfig.ready()``. A later call replaces the
+    earlier registration, and ``None`` restores the built-in default.
     """
-    path = getattr(settings, "OPENEDX_LEARNING_LEARNER_RESOLVER", None)
-    resolver = import_string(path) if path else default_learner_resolver
+    global _registered_resolver  # pylint: disable=global-statement
+    _registered_resolver = resolver
+
+
+def resolve_learner(request: Request, course_key: CourseKey, learner_id: int | None) -> AbstractBaseUser:
+    """
+    Return the user whose statuses the request may read, as decided by the registered resolver.
+
+    UNSTABLE: see :func:`default_learner_resolver`, which documents the contract.
+
+    Uses :func:`default_learner_resolver` when a host has registered none with :func:`set_learner_resolver`.
+    """
+    resolver = _registered_resolver or default_learner_resolver
     return resolver(request, course_key, learner_id)

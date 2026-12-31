@@ -51,8 +51,26 @@ usage keys of every subsection with criteria, including hidden and unreleased on
     ]
 
 The learner routes that name a learner with a ``learner_id`` query parameter ask a resolver whose
-dotted path is the top-level setting ``OPENEDX_LEARNING_LEARNER_RESOLVER``. The built-in default
-admits only the requester: a request with no ``learner_id``, or with the requester's own id, reads
-the requester's data, and any other id answers 404. A host that lets course staff read another
-learner's data, or supports masquerading, sets the setting to its own callable. The callable's contract is in
+data the request may read. The built-in default admits only the requester: a request with no
+``learner_id``, or with the requester's own id, reads the requester's data, and any other id answers
+404. A host that lets course staff read another learner's data, or supports masquerading, registers
+its own callable with ``set_learner_resolver`` at startup:
+
+.. code-block:: python
+
+    # apps.py of one of the host's apps
+    from django.apps import AppConfig
+
+
+    class MyHostConfig(AppConfig):
+        name = "my_host_app"
+
+        def ready(self):
+            from openedx_learning.applets.cbe.rest_api.learner_resolver import set_learner_resolver
+
+            from .resolvers import learner_resolver
+
+            set_learner_resolver(learner_resolver)
+
+The callable's contract is in
 `ADR 0008 <../../docs/openedx_learning/decisions/0008-learner-resolver.rst>`__.

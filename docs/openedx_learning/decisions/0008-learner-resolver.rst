@@ -34,9 +34,8 @@ Decision
 --------
 
 1. The learner routes that name a learner with a ``learner_id`` query parameter (the competency statuses route,
-   and later routes that adopt the resolver) ask a single callable, the **learner resolver**, whose dotted path is
-   the top-level Django setting ``OPENEDX_LEARNING_LEARNER_RESOLVER``. When the setting is absent, a built-in
-   default is used.
+   and later routes that adopt the resolver) ask a single callable, the **learner resolver**, which a host
+   registers with ``set_learner_resolver``. When none is registered, a built-in default is used.
 
 2. The signature is ``resolver(request, course_key, learner_id) -> User``:
 
@@ -69,12 +68,9 @@ Decision
    default ignores course access: any signed-in user may read their own statuses for any course key, because the
    response then holds only that user's own data.
 
-5. The setting is read and the callable imported on every call. Skipping a cache lets tests change the setting with
-   ``override_settings``, and after the first call ``import_string`` does no import work.
-
-6. The setting is top-level and not a key of the ``OPENEDX_LEARNING`` dict. The LMS applies each top-level key of its
-   YAML configuration to the Django settings, so an operator who sets ``OPENEDX_LEARNING`` replaces the whole dict
-   and would silently drop a resolver path stored inside it.
+5. The host registers the resolver in code at startup, as it replaces a permission with ``rules.set_perm``, not
+   through a Django setting. No operator needs to swap it by configuration, and a wrong value would silently change
+   who can read learner data. A later registration replaces an earlier one, and ``None`` restores the default.
 
 Alternatives Considered
 -----------------------
@@ -88,23 +84,23 @@ the whole decision. Keeping one seam responsible for one decision avoids two mec
 its steps pass a dict of keyword arguments through the pipeline rather than returning a single user, and an
 unconfigured pipeline returns its input unchanged, so the self-only default would still have to live in the calling
 code. Pipelines are also configured in the separate ``OPEN_EDX_FILTERS_CONFIG`` structure, which adds a second
-place to look for something a single dotted path expresses.
+place to look for something a single registration call expresses.
 
-**A key inside the** ``OPENEDX_LEARNING`` **dict.** Grouping the setting with the app's other configuration is
-tidier. It is rejected for the reason in decision 6: a host's YAML loader replaces that dict whole.
+**A Django setting holding a dotted path.** A host could name its callable in configuration without writing
+startup code. It is rejected for the reasons in decision 5.
 
 Consequences
 ------------
 
-- A host that needs staff access, masquerading, or enrollment checks writes one function and points the setting at
-  it. ``openedx-platform`` can wrap its existing learner lookup, which already raises a bare ``Http404``.
-- Without configuration, the routes that use the resolver serve a requester only their own data, and answer 404 for
-  any other ``learner_id``.
+- A host that needs staff access, masquerading, or enrollment checks writes one function and registers it.
+  ``openedx-platform`` can wrap its existing learner lookup, which already raises a bare ``Http404``.
+- Without a registered resolver, the routes that use the resolver serve a requester only their own data, and answer
+  404 for any other ``learner_id``.
 - Later learner routes that name a learner reuse the same seam and inherit its refusal behavior.
 - The resolver contract is UNSTABLE while this ADR is Proposed and the routes that use the resolver are UNSTABLE, so
   it may change without a deprecation cycle. Once this ADR is Accepted and those routes are stabilized, changing the
   signature or exception semantics follows the DEPR process, as for other public APIs.
-- A host that restricts ``view_course_competency_criteria`` must also set a resolver that applies the same
+- A host that restricts ``view_course_competency_criteria`` must also register a resolver that applies the same
   restriction. The default resolver ignores course access, so without one the criteria route and the learner routes
   disagree on who may read a course run.
 - A host resolver that admits course staff lets them read where else the learner demonstrated a competency, because

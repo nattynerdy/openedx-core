@@ -5,13 +5,12 @@ Fixtures live in this directory's conftest.py. The resolver that chooses whose s
 test_learner_resolver.py; here it is exercised through the view.
 """
 from datetime import datetime
-from unittest.mock import patch
+from unittest.mock import Mock
 from urllib.parse import urlencode
 
 import pytest
 from django.contrib.auth import get_user_model
 from django.http import Http404
-from django.test import override_settings
 from django.urls import reverse
 from opaque_keys.edx.locator import CourseLocator
 from rest_framework import status
@@ -34,7 +33,6 @@ from .utils import make_course_run, make_leaf_criterion, make_tag
 
 pytestmark = pytest.mark.django_db
 
-RESOLVER_PATH = "tests.openedx_learning.applets.cbe.test_learner_statuses_views"
 UNKNOWN_USER_ID = 987654
 
 
@@ -147,7 +145,6 @@ def test_malformed_course_key_is_checked_before_learner_id(user_client: APIClien
     assert response.status_code == status.HTTP_400_BAD_REQUEST
 
 
-@override_settings(OPENEDX_LEARNING_LEARNER_RESOLVER=f"{RESOLVER_PATH}.resolver_denying")
 @pytest.mark.parametrize(
     ("course_key", "query", "expected_status"),
     [
@@ -157,9 +154,11 @@ def test_malformed_course_key_is_checked_before_learner_id(user_client: APIClien
     ids=["malformed course key", "malformed learner_id"],
 )
 def test_resolver_is_asked_only_after_the_course_key_and_learner_id_are_valid(
-    user_client: APIClient, plain_key: str, course_key: str | None, query: dict, expected_status: int,
+    user_client: APIClient, *, plain_key: str, course_key: str | None, query: dict, expected_status: int,
+    register_resolver,
 ) -> None:
     """A resolver that refuses everything is not reached while the key or the learner_id is invalid."""
+    register_resolver(resolver_denying)
     response = user_client.get(statuses_url(course_key or plain_key, **query))
 
     assert response.status_code == expected_status
@@ -311,16 +310,16 @@ def test_demonstrated_in_course_is_rendered_as_key_and_title(
 
 
 # =================================================================================================
-# A configured resolver
+# A registered resolver
 # =================================================================================================
 
 
-@override_settings(OPENEDX_LEARNING_LEARNER_RESOLVER=f"{RESOLVER_PATH}.resolver_returning_resolved_user")
-def test_configured_resolver_chooses_whose_statuses_are_returned(
+def test_registered_resolver_chooses_whose_statuses_are_returned(
     user_client: APIClient, *, user, plain_key: str, course_run: CourseRun, tag: Tag,
-    default_rule_profile: CompetencyRuleProfile, now: datetime,
+    default_rule_profile: CompetencyRuleProfile, now: datetime, register_resolver,
 ) -> None:
-    """The statuses returned are those of the user the configured resolver returns, not the requester's."""
+    """The statuses returned are those of the user the registered resolver returns, not the requester's."""
+    register_resolver(resolver_returning_resolved_user)
     resolved = get_user_model().objects.create(username="resolved")
     criterion = make_leaf_criterion(tag, course_run, default_rule_profile, "s1")
     StudentCompetencyCriterionStatus.objects.create(
@@ -338,10 +337,9 @@ def test_configured_resolver_chooses_whose_statuses_are_returned(
     ]
 
 
-@override_settings(OPENEDX_LEARNING_LEARNER_RESOLVER=f"{RESOLVER_PATH}.resolver_returning_resolved_user")
 @pytest.mark.parametrize("pass_learner_id", [False, True], ids=["absent", "present"])
 def test_resolver_receives_the_plain_course_key_and_an_integer_learner_id(
-    user_client: APIClient, *, user, course_run: CourseRun, pass_learner_id: bool,
+    user_client: APIClient, *, user, course_run: CourseRun, pass_learner_id: bool, register_resolver,
 ) -> None:
     """
     The resolver is handed the course key with its branch stripped, and ``learner_id`` as an int, or None when the
@@ -351,8 +349,10 @@ def test_resolver_receives_the_plain_course_key_and_an_integer_learner_id(
     query = {"learner_id": user.id} if pass_learner_id else {}
     drafted_key = str(_locator(course_run).for_branch("draft-branch"))
 
-    with patch(f"{RESOLVER_PATH}.resolver_returning_resolved_user", wraps=resolver_returning_resolved_user) as resolver:
-        response = user_client.get(statuses_url(drafted_key, **query))
+    resolver = Mock(wraps=resolver_returning_resolved_user)
+    register_resolver(resolver)
+
+    response = user_client.get(statuses_url(drafted_key, **query))
 
     assert response.status_code == status.HTTP_200_OK
     (_, course_key, learner_id), _ = resolver.call_args
@@ -363,13 +363,13 @@ def test_resolver_receives_the_plain_course_key_and_an_integer_learner_id(
     assert learner_id is None or isinstance(learner_id, int)
 
 
-@override_settings(OPENEDX_LEARNING_LEARNER_RESOLVER=f"{RESOLVER_PATH}.resolver_denying")
 @pytest.mark.parametrize("with_criteria", [True, False], ids=["course with criteria", "course without criteria"])
 def test_resolver_denial_gets_403_whether_or_not_the_course_has_criteria(
     user_client: APIClient, *, plain_key: str, course_run: CourseRun, tag: Tag,
-    default_rule_profile: CompetencyRuleProfile, with_criteria: bool,
+    default_rule_profile: CompetencyRuleProfile, with_criteria: bool, register_resolver,
 ) -> None:
     """A resolver that raises PermissionDenied gives 403 for any course, so the refusal does not depend on data."""
+    register_resolver(resolver_denying)
     if with_criteria:
         make_leaf_criterion(tag, course_run, default_rule_profile, "s1")
 
@@ -380,15 +380,15 @@ def test_resolver_denial_gets_403_whether_or_not_the_course_has_criteria(
 
 
 @pytest.mark.parametrize(
-    "resolver", ["resolver_raising_http404_with_message", "resolver_raising_not_found_with_message"],
+    "resolver", [resolver_raising_http404_with_message, resolver_raising_not_found_with_message],
 )
 def test_resolver_404_with_a_message_gets_the_standard_bare_404(
-    user_client: APIClient, plain_key: str, resolver: str,
+    user_client: APIClient, *, plain_key: str, resolver, register_resolver,
 ) -> None:
     """A message on a resolver's 404 does not reach the client, so a refusal cannot be told from an unknown id."""
     unknown_id = user_client.get(statuses_url(plain_key, learner_id=UNKNOWN_USER_ID))
-    with override_settings(OPENEDX_LEARNING_LEARNER_RESOLVER=f"{RESOLVER_PATH}.{resolver}"):
-        response = user_client.get(statuses_url(plain_key, learner_id=UNKNOWN_USER_ID))
+    register_resolver(resolver)
+    response = user_client.get(statuses_url(plain_key, learner_id=UNKNOWN_USER_ID))
 
     assert response.status_code == status.HTTP_404_NOT_FOUND
     assert response.content == unknown_id.content
